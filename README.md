@@ -4,7 +4,8 @@ Look around freely while a Factorio replay runs: other parts of the base, other 
 The replay itself is not affected.
 
 Tested with Factorio **2.1.28** and **2.0.77** (Space Age), on Linux and Windows, with the versions
-downloaded from factorio.com. Other 2.0 and 2.1 versions may work; the Steam versions are untested.
+downloaded from factorio.com. The Steam version was tested with 2.1.28 on Windows and 2.0.77 on Linux.
+Other 2.0 and 2.1 versions may work.
 This is an unofficial tool, not made or supported by Wube.
 
 ## Use
@@ -19,11 +20,16 @@ You can also give the path, for example to switch between two installs:
 
 **Linux**: run `./factorio-freecam`, or `./factorio-freecam path/to/factorio`.
 
+**Steam**: start Factorio with this program, not from Steam. It is in `steamapps/common/Factorio` in the
+Steam library. If Steam is not running, the game says so and works anyway.
+
 Then start a replay as usual: Load game -> play button on the save. Factorio only plays a replay in the
 version it was recorded with. Start the game normally when you are not watching replays.
 
-The Windows program is not signed, and it works by loading a library into the game, which some antivirus
-programs dislike in general. If you would rather not run the binaries, build them yourself (see below).
+Windows shows "Windows protected your PC" the first time, because the program is new and not signed: click
+"More info" and then "Run anyway". Microsoft Defender itself found nothing wrong in our test. The program
+works by loading a library into the game, which some other antivirus programs may dislike. If you would
+rather not run the binaries, build them yourself (see below).
 
 ## Controls
 
