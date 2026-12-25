@@ -10,7 +10,8 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      # not actions/checkout: it cannot check out this SHA-256 repository
+      - run: git clone --depth 1 --branch "$GITHUB_REF_NAME" "https://github.com/$GITHUB_REPOSITORY" .
       - run: pip install --break-system-packages ziglang==0.17.1
       - run: make dist VERSION="$GITHUB_REF_NAME"
       - run: cd dist && sha256sum *.tar.gz *.zip */*.so */*.dll */*.exe
