@@ -1,0 +1,7 @@
+.work/
+dist/
+replay_freecam.so
+*.dll
+*.exe
+*.log
+__pycache__/

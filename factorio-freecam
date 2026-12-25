@@ -1,0 +1,21 @@
+#!/bin/bash
+# Start Factorio with the free replay camera.
+# Usage: factorio-freecam [path/to/factorio-dir-or-binary] [factorio options...]
+# Default install: $FACTORIO_DIR, or the first one found in the places below.
+here=$(dirname "$(readlink -f "$0")")
+bin=$FACTORIO_DIR
+if [ -n "$1" ] && [ "${1#-}" = "$1" ]; then bin=$1; shift; fi
+if [ -z "$bin" ]; then
+  for d in ~/local/factorio ~/factorio ~/Factorio ~/Games/factorio /opt/factorio \
+           ~/.steam/steam/steamapps/common/Factorio ~/.local/share/Steam/steamapps/common/Factorio; do
+    [ -x "$d/bin/x64/factorio" ] && { bin=$d; break; }
+  done
+  [ -n "$bin" ] || { echo "Factorio not found. Usage: $0 path/to/factorio" >&2; exit 1; }
+fi
+[ -d "$bin" ] && bin=$bin/bin/x64/factorio
+[ -x "$bin" ] || { echo "No Factorio binary at $bin" >&2; exit 1; }
+[ -f "$here/replay_freecam.so" ] || make -C "$here" || exit 1
+# Otherwise a Steam copy would close and have Steam start it again, without the library.
+export SteamAppId=427520
+export LD_PRELOAD="$here/replay_freecam.so${LD_PRELOAD:+:$LD_PRELOAD}"
+exec "$bin" "$@"
