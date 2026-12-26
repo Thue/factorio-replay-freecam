@@ -139,6 +139,7 @@ static std::unique_ptr<seek::Replay> replay;     // the one that was opened
 static uint64_t distance, last_save;             // distance: `every`, or more if there is too little space
 static uint64_t shown_tick, shown_end, before;   // for drawing; tick at the last frame
 static double gui_seen;                          // last time the replay's own panel was updated
+static int frames_without;                       // painted since then. Time alone is not enough: what is pressed while the game stands still (saving, loading) comes before the next frame
 static void *font;
 
 enum { NONE, WANTED, DRAWN, STEPPING };          // WANTED: until "Going to ..." is on the screen, as loading blocks the game
@@ -174,6 +175,7 @@ static std::mutex asked_mutex; static std::vector<std::pair<Ask, int64_t>> asked
 static void ask(Ask what, int64_t value = 0) { std::lock_guard<std::mutex> l(asked_mutex); asked.push_back({what, value}); }
 static auto take_asked() { std::lock_guard<std::mutex> l(asked_mutex); return std::exchange(asked, {}); }
 static bool visible = true;
+static const bool testing = getenv("SEEK_JUMP"); static std::string told;       // the log says where things are on the screen
 static struct { float x, y; } mouse;
 static struct { int x, y, w, h, hit0, hit1; } bar;         // on the screen; hit: rows that react to the mouse
 static std::string notice; static double notice_until;       // shown above the timeline for some seconds; 0: not shown yet
@@ -185,7 +187,7 @@ static struct { bool open; size_t count = 10; std::vector<uint64_t> chosen; uint
 static struct Button { int x, y, w, h; Ask what; int value; } buttons[8]; static int button_count;         // on the screen
 static struct { int value; double since, last; } held;       // the mouse button is down on - or +
 static struct { int x, y, w, h; } share_box;
-static bool watching_replay() { return replay && shown_end && now() - gui_seen < 1; }
+static bool watching_replay() { return replay && shown_end && (now() - gui_seen < 1 || frames_without < 10); }
 static bool shown() { return visible && watching_replay(); }
 static bool over_bar() { return shown() && bar.w && mouse.x >= bar.x - 8 && mouse.x < bar.x + bar.w + 8 && mouse.y >= bar.hit0 && mouse.y < bar.hit1; }
 static bool over_hint() { return shown() && waiting && !state && mouse.x >= hint.x && mouse.x < hint.x + hint.w && mouse.y >= hint.y && mouse.y < hint.y + hint.h; }
@@ -313,7 +315,7 @@ static void draw(uint8_t *g) {
   if (!disk_until) disk_until = now() + 20;
   if (near_it) disk_until = std::max(disk_until, now() + 1.5);                // time to reach it with the mouse
   disk.w = 0; button_count = 0; share_box.w = 0;
-  static const bool testing = getenv("SEEK_JUMP"); static std::string told; std::string on_screen = "timeline " + std::to_string(bar.x) + "," + std::to_string(bar.y + bar.h / 2) + "," + std::to_string(bar.w);
+  std::string on_screen = "timeline " + std::to_string(bar.x) + "," + std::to_string(bar.y + bar.h / 2) + "," + std::to_string(bar.w);
   auto button = [&](int x, int y, const std::string &s, Ask what, int value = 0) {                 // returns its right side
     Button b{x, y, width(s) + S(20), line + S(8), what, value}; bool on = over(b);
     rect(b.x, b.y, b.w, b.h, on ? color(1, .63, .2) : color(.4, .4, .4)); text(x + S(10), y + S(4), s, on ? color(0, 0, 0) : white); buttons[button_count++] = b;
@@ -374,14 +376,15 @@ static void prepare(uint8_t *renderer) {
   orig_prepare(renderer);
   uint8_t *g = field<uint8_t *>(*(void **)L->gui.p, L->gui_graphics);
   if (field<uint8_t *>(g, L->graphics_queue) != renderer + L->r_queue) return;  // drawing something else, such as a screenshot
-  if (shown() && font) draw(g);
+  if (frames_without < 1000) frames_without++;
+  if (shown() && font) draw(g); else if (testing && told != "nothing") LOG("on the screen: %s", (told = "nothing").c_str());
   if (settling) settling--;
   if (state == WANTED) state = DRAWN;
 }
 
 // The replay's own panel: tells that a replay is on the screen, and has a font.
 static void logic(uint8_t *gui, double dt) {
-  gui_seen = now();
+  gui_seen = now(); frames_without = 0;
   for (uint8_t *style = gui + L->gui_label + L->label_style_at; style; style = field<uint8_t *>(style, L->style_parent)) if ((font = field<void *>(style, L->style_font))) break;
   orig_logic(gui, dt);
   // After a checkpoint was loaded, this new panel shows the first player. Choose the one from before in its list, as the user would.
