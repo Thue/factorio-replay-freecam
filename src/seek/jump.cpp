@@ -274,7 +274,7 @@ static void draw(uint8_t *g) {
   auto S = [](int v) { return (int)L->as<Scaled (*)(Scaled)>(L->scaled)(v); };
   auto rect = [&](int x, int y, int w, int h, Color c) { Rect r{x, y, w, h}; if (w > 0) L->as<void (*)(void *, const Rect *, const Color *)>(L->fill_rect)(g, &r, &c); };
   auto text = [&](int x, int y, const std::string &s, Color c) {
-    Point p{x, y}; L->as<void (*)(void *, const Point *, std::string_view, const Color *, void *, int, int)>(L->text_lines)(g, &p, s, &c, font, 0, 0); };
+    Point p{x, y}; L->as<void (*)(void *, const Point *, std::string_view, const Color *, void *, int, int)>(L->text_lines)(g, &p, s, &c, font, 0, 0); };      // the first 0: agui::RichTextSetting, no [color=...] or [img=...]: names come from other people too
   auto width = [&](const std::string &s) { return L->as<int (*)(void *, std::string_view, int, double)>(L->text_width)(font, s, 0, 1); };
   auto centered = [&](int x, int y, const std::string &s, Color c) { text(x - width(s) / 2, y, s, c); };
   field<uint64_t>(g, L->graphics_offset) = 0;                                // offset of the last drawn widget
