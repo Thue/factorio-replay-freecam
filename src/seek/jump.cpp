@@ -313,13 +313,17 @@ static void draw(uint8_t *g) {
   if (!disk_until) disk_until = now() + 20;
   if (near_it) disk_until = std::max(disk_until, now() + 1.5);                // time to reach it with the mouse
   disk.w = 0; button_count = 0; share_box.w = 0;
+  static const bool testing = getenv("SEEK_JUMP"); static std::string told; std::string on_screen = "timeline " + std::to_string(bar.x) + "," + std::to_string(bar.y + bar.h / 2) + "," + std::to_string(bar.w);
   auto button = [&](int x, int y, const std::string &s, Ask what, int value = 0) {                 // returns its right side
     Button b{x, y, width(s) + S(20), line + S(8), what, value}; bool on = over(b);
-    rect(b.x, b.y, b.w, b.h, on ? color(1, .63, .2) : color(.4, .4, .4)); text(x + S(10), y + S(4), s, on ? color(0, 0, 0) : white); buttons[button_count++] = b; return x + b.w; };
+    rect(b.x, b.y, b.w, b.h, on ? color(1, .63, .2) : color(.4, .4, .4)); text(x + S(10), y + S(4), s, on ? color(0, 0, 0) : white); buttons[button_count++] = b;
+    if (testing) on_screen += "|" + s + " " + std::to_string(b.x + b.w / 2) + "," + std::to_string(b.y + b.h / 2);
+    return x + b.w; };
   if (much || now() < disk_until) {
     std::string s = "Checkpoints: this replay " + gb(replay->bytes) + ", all replays " + gb(replay->all) + (replay->available == replay->unknown ? "" : "; " + gb(replay->available) + " free on the disk") + " (open folder)";
     int w = width(s) + S(16), h = line + S(8); disk = {W - S(12) - w, top - h - S(2), w, h};
     rect(disk.x, disk.y, w, h, over_disk() ? color(.3, .3, .3, .95) : color(.1, .1, .1, .92)); text(disk.x + S(8), disk.y + S(4), s, much ? orange : grey);
+    if (testing) on_screen += "|disk " + std::to_string(disk.x + w / 2) + "," + std::to_string(disk.y + h / 2);
     std::string t = "Share..."; if (!points.empty()) button(disk.x - S(24) - width(t), disk.y, t, SHARE);
   }
   // A larger box in the middle: how far the seek is, or that it is ready
@@ -364,6 +368,7 @@ static void draw(uint8_t *g) {
     int free = button_count && buttons[0].what == SHARE ? buttons[0].x : disk.w ? disk.x : W;       // above what is at the right, if it is long
     if (now() < notice_until) bubble(0, notice, S(12) + width(notice) + S(24) > free ? line + S(10) : 0); else notice.clear();
   }
+  if (testing && on_screen != told) { told = on_screen; LOG("on the screen: %s", told.c_str()); }      // where a test can click
 }
 static void prepare(uint8_t *renderer) {
   orig_prepare(renderer);
