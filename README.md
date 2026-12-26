@@ -34,7 +34,7 @@ another version, the program tells you which one is needed. In Steam: right clic
 Versions & Betas. Steam has only some of the old versions; factorio.com has all of them.
 
 **Try it with a world record**: [RSNG_WR_3_13_49_demo.zip](https://github.com/Thue/factorio-replay-freecam/releases/download/v1.1/RSNG_WR_3_13_49_demo.zip)
-(216 MB) is the RSNG+ world record of 3:13:49, shown with the runner's permission. Checkpoints are included, so you can jump around in it at once. Open it as described
+(216 MB) is the RSNG+ world record of 3:13:49. Checkpoints are included, so you can jump around in it at once. Open it as described
 above; do not unpack it. It needs Factorio **2.0.77** with Space Age.
 
 Windows shows "Windows protected your PC" the first time, because the program is new and not signed: click
