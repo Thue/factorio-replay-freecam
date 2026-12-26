@@ -7,8 +7,8 @@
 The replay itself is not affected.
 
 Tested with Factorio **2.1.28** and **2.0.77** (Space Age), on Linux and Windows. The timeline was also tested with
-2.0.64, 2.0.72, 2.0.76 and 2.1.8 on Linux and 2.0.76 on Windows. The Steam version: 2.0.76 and 2.0.77 on Windows; only the camera with 2.1.28
-on Windows and 2.0.77 on Linux. Other 2.0 and 2.1 versions may work; if the timeline does not, the program says so, and the camera still works.
+2.0.64, 2.0.72, 2.0.76 and 2.1.8 on Linux and 2.0.76 on Windows. The Steam version: 2.0.76, 2.0.77 and 2.1.28 on Windows;
+only the camera with 2.0.77 on Linux. Other 2.0 and 2.1 versions may work; if the timeline does not, the program says so, and the camera still works.
 This is an unofficial tool, not made or supported by Wube.
 
 ## Use
