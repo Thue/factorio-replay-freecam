@@ -75,6 +75,7 @@ _Static_assert(sizeof(SurfaceView) == 0x28, "SurfaceView layout");
 static int off_replay_game = 0x6f0;     /* Game* in ReplayGui (Linux; read from the pdb on Windows) */
 
 /* ---- state ---- */
+__attribute__((visibility("default"))) int freecam_keep_view;   /* the seek library sets it before it replaces the game */
 static void *replay_game;     /* Game* of the running replay */
 static double replay_seen;    /* last time ReplayGui::logic ran */
 static bool active, enter_req, chart;
@@ -140,8 +141,13 @@ static void on_motion(double dx, double dy) {
 #define I32(o) (*(const int32_t *)(e + (o)))
 #define F32(o) (*(const float *)(e + (o)))
 /* Observes SDL events; never consumes them. SDL2 (Factorio 2.0) and SDL3 (2.1) layouts. */
+#ifdef _WIN32
+void seek_event(const uint8_t *e);      /* the timeline looks at an event first (src/seek/jump.cpp) */
+#else
+#define seek_event(e)                   /* there it is a library of its own */
+#endif
 static int on_event(void *ud, const uint8_t *e) {
-  (void)ud;
+  (void)ud; seek_event(e);
   uint32_t t = U32(0);
   if (t != 0x200 && t != 0x20f && (t < 0x300 || t > 0x403)) return 1;
   LOCK();
@@ -585,7 +591,7 @@ static void *hook_view(VIEW_ARGS) {
 static void (*orig_game_gone)(void *);
 static void hook_game_gone(void *game) {
   LOCK();
-  if (game == replay_game) { replay_game = NULL; active = false; }
+  if (game == replay_game) { replay_game = NULL; if (!freecam_keep_view) active = false; }
   UNLOCK();
   orig_game_gone(game);
 }
@@ -595,7 +601,9 @@ static void hook_logic(void *gui, double dt) {
   static bool watching;
   LOCK();
   void *g = *(void **)((uint8_t *)gui + off_replay_game);
-  if (g != replay_game || !in_replay()) {          /* a new replay: start by following */
+  if (freecam_keep_view) {                         /* the same replay at another time */
+    freecam_keep_view = 0; replay_game = g; windows_hidden = false;
+  } else if (g != replay_game || !in_replay()) {   /* a new replay: start by following */
     replay_game = g; active = enter_req = dragging = home_req = windows_hidden = false;
     wheel = drag_x = drag_y = 0; surf_step = 0; surf_click = -1;
     memset(key, 0, sizeof key); memset(mem, 0, sizeof mem);

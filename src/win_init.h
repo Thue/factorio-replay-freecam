@@ -300,6 +300,9 @@ static bool init(void) {
   return true;
 }
 
+#include "seek/win_seek.h"
+void seek_init(void);
+
 /* The log is next to this library; launcher.c reads the first lines to see whether it worked. */
 BOOL WINAPI DllMain(HINSTANCE self, DWORD why, LPVOID unused) {
   (void)unused;
@@ -308,7 +311,7 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD why, LPVOID unused) {
     DWORD n = GetModuleFileNameW(self, path, 32760);
     DisableThreadLibraryCalls(self);
     if (n > 4 && n < 32760) { wcscpy(path + n - 4, L".log"); logfile = _wfopen(path, L"w"); }
-    init();                                      /* on failure the game just runs without free camera */
+    if (init()) seek_init();                                      /* on failure the game just runs without free camera */
   }
   return TRUE;
 }

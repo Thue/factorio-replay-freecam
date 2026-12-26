@@ -1,6 +1,7 @@
 .work/
 dist/
-replay_freecam.so
+*.so
+*.o
 *.dll
 *.exe
 *.log

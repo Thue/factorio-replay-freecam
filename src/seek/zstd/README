@@ -1,0 +1,1 @@
+zstd 1.5.7 as one file, made with build/single_file_libs/combine.py from https://github.com/facebook/zstd/releases/tag/v1.5.7

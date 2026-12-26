@@ -1,10 +1,16 @@
 #!/bin/bash
 # Start Factorio with the free replay camera.
-# Usage: factorio-freecam [path/to/factorio-dir-or-binary] [factorio options...]
+# Usage: factorio-freecam [replay.zip] [path/to/factorio-dir-or-binary] [factorio options...]
+# With a replay it looks whether it is for this version, and puts it in the saves.
 # Default install: $FACTORIO_DIR, or the first one found in the places below.
 here=$(dirname "$(readlink -f "$0")")
 bin=$FACTORIO_DIR
-if [ -n "$1" ] && [ "${1#-}" = "$1" ]; then bin=$1; shift; fi
+for i in 1 2; do                                                  # in any order
+  if [[ "${1,,}" == *.zip ]]; then
+    [ -f "$1" ] && [ -z "$replay" ] || { echo "There is no replay $1, or more than one" >&2; exit 1; }
+    replay=$(readlink -f -- "$1"); shift
+  elif [ -n "$1" ] && [ "${1#-}" = "$1" ] && [ -z "$given" ]; then bin=$1 given=1; shift; fi
+done
 if [ -z "$bin" ]; then
   for d in ~/local/factorio ~/factorio ~/Factorio ~/Games/factorio /opt/factorio \
            ~/.steam/steam/steamapps/common/Factorio ~/.local/share/Steam/steamapps/common/Factorio; do
@@ -14,8 +20,39 @@ if [ -z "$bin" ]; then
 fi
 [ -d "$bin" ] && bin=$bin/bin/x64/factorio
 [ -x "$bin" ] || { echo "No Factorio binary at $bin" >&2; exit 1; }
-[ -f "$here/replay_freecam.so" ] || make -C "$here" || exit 1
 # Otherwise a Steam copy would close and have Steam start it again, without the library.
 export SteamAppId=427520
-export LD_PRELOAD="$here/replay_freecam.so${LD_PRELOAD:+:$LD_PRELOAD}"
+if [ -n "$replay" ]; then
+  command -v python3 > /dev/null || { echo "Please install python3: it is needed to open a replay this way" >&2; exit 1; }
+  need=$(python3 -I - "$replay" <<'P'
+import struct, sys, zipfile
+try:
+    z = zipfile.ZipFile(sys.argv[1]); n = next(n for n in z.namelist() if n.endswith("/level-init.dat"))
+    print("%d.%d.%d" % struct.unpack("<3H", z.open(n).read(6)))
+except Exception: sys.exit("This file is not a save with a replay.")
+P
+) || exit 1
+  have=$("$bin" --version | sed -n 's/^Version: \([0-9.]*\) .*/\1/p')
+  if [ "$need" != "$have" ]; then
+    echo "This replay needs Factorio $need, and this is $have ($bin)." >&2
+    echo "Steam: right click on Factorio > Properties > Game Versions & Betas. Not in that list: factorio.com has all versions." >&2; exit 1
+  fi
+  root=$(dirname "$(dirname "$(dirname "$(readlink -f "$bin")")")"); saves=~/.factorio/saves
+  grep -qs 'use-system-read-write-data-directories=false' "$root/config-path.cfg" && saves=$root/saves
+  mkdir -p "$saves" || exit 1
+  n=$(basename "$replay"); n=${n%.*}; to=$saves/$n.zip
+  for ((i=2; ; i++)); do [ -e "$to" ] && ! cmp -s "$to" "$replay" || break; to="$saves/$n ($i).zip"; done      # never replaces another save
+  [ -e "$to" ] || cp "$replay" "$to" || exit 1
+  echo "The replay is in your saves. In Factorio: Single player > Load game > $(basename "$to" .zip | tr -d '[:cntrl:]') > the small play button above the picture."
+fi
+if ! [ -f "$here/replay_freecam.so" ] || ! [ -f "$here/replay_seek.so" ]; then              # from source
+  for i in make gcc g++; do command -v $i > /dev/null || { echo "Please install $i (Debian, Ubuntu: sudo apt install build-essential), or use the archive for Linux from the releases" >&2; exit 1; }; done
+  make -C "$here" || exit 1
+fi
+# LD_PRELOAD cannot have spaces or colons in a path: a link without them, in the user's own temporary folder
+case "$here" in *[\ :]*)
+  [ -d "$XDG_RUNTIME_DIR" ] && ln -sfn "$here" "$XDG_RUNTIME_DIR/factorio-freecam" || { echo "Please move this folder to a path without spaces and colons: $here" >&2; exit 1; }
+  here=$XDG_RUNTIME_DIR/factorio-freecam;;
+esac
+export LD_PRELOAD="$here/replay_seek.so:$here/replay_freecam.so${LD_PRELOAD:+:$LD_PRELOAD}"         # the timeline first, to see clicks before the camera does
 exec "$bin" "$@"
