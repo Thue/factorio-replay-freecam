@@ -304,14 +304,16 @@ static bool init(void) {
 void seek_init(void);
 
 /* The log is next to this library; launcher.c reads the first lines to see whether it worked. */
+__attribute__((noinline)) static void attach(HINSTANCE self) {
+  wchar_t path[32768];
+  DWORD n = GetModuleFileNameW(self, path, 32760);
+  if (n > 4 && n < 32760) { wcscpy(path + n - 4, L".log"); logfile = _wfopen(path, L"w"); }
+  if (init()) seek_init();                                        /* on failure the game just runs without free camera */
+}
+/* Called for every thread of the game too: DisableThreadLibraryCalls does nothing for a library with thread-local storage. Some of these threads have
+ * a very small stack (of the NVIDIA driver, for example), so nothing large may be here: that would crash the game when it starts. */
 BOOL WINAPI DllMain(HINSTANCE self, DWORD why, LPVOID unused) {
   (void)unused;
-  if (why == DLL_PROCESS_ATTACH) {
-    wchar_t path[32768];
-    DWORD n = GetModuleFileNameW(self, path, 32760);
-    DisableThreadLibraryCalls(self);
-    if (n > 4 && n < 32760) { wcscpy(path + n - 4, L".log"); logfile = _wfopen(path, L"w"); }
-    if (init()) seek_init();                                      /* on failure the game just runs without free camera */
-  }
+  if (why == DLL_PROCESS_ATTACH) attach(self);
   return TRUE;
 }
