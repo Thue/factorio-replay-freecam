@@ -33,6 +33,10 @@ it in your saves. Factorio only plays a replay in the version it was recorded wi
 another version, the program tells you which one is needed. In Steam: right click on Factorio -> Properties -> Game
 Versions & Betas. Steam has only some of the old versions; factorio.com has all of them.
 
+**Try it with a world record**: [RSNG_WR_3_13_49_demo.zip](https://github.com/Thue/factorio-replay-freecam/releases/download/v1.1/RSNG_WR_3_13_49_demo.zip)
+(216 MB) is the RSNG+ world record of 3:13:49, shown with the runner's permission. Checkpoints are included, so you can jump around in it at once. Open it as described
+above; do not unpack it. It needs Factorio **2.0.77** with Space Age.
+
 Windows shows "Windows protected your PC" the first time, because the program is new and not signed: click
 "More info" and then "Run anyway". Microsoft Defender itself found nothing wrong in our test. The program
 works by loading a library into the game, which some other antivirus programs may dislike. If you would
