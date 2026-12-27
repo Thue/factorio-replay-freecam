@@ -4,43 +4,35 @@
 - **Free camera**: look around freely while the replay runs: other parts of the base, other planets, platforms.
 - **Share** a replay with checkpoints in it: others can jump there at once.
 
-The replay itself is not affected.
-
-Tested with Factorio **2.1.28** and **2.0.77** (Space Age), on Linux and Windows. The timeline was also tested with
-2.0.64, 2.0.72, 2.0.76 and 2.1.8 on Linux and 2.0.76 on Windows. The Steam version: 2.0.76, 2.0.77 and 2.1.28 on Windows;
-only the camera with 2.0.77 on Linux. Other 2.0 and 2.1 versions may work; if the timeline does not, the program says so, and the camera still works.
+Tested with Factorio **2.1.28** and **2.0.77**, on Linux and Windows, also with Steam. Other 2.0 and 2.1 versions may work;
+if the timeline does not, the program says so, and the camera still works.
 This is an unofficial tool, not made or supported by Wube.
 
 ## Use
 
-Download the archive for your system from
-[Releases](https://github.com/Thue/factorio-replay-freecam/releases) and unpack the whole archive anywhere.
+Download the archive for your system from [Releases](https://github.com/Thue/factorio-replay-freecam/releases)
+(`...-windows.zip` or `...-linux.tar.gz`) and unpack the whole archive anywhere.
 
-**Windows**: run `factorio-freecam.exe`. It finds Factorio in Steam by itself. Otherwise it asks the first time where
-`factorio.exe` is (in `bin\x64` of the Factorio folder). It needs the `factorio.pdb` that comes with the game in the same folder.
-To use another Factorio, drop its folder on the program, or give the path: `factorio-freecam.exe "D:\factorio 2.0"`.
+**Windows**: run `factorio-freecam.exe`. Windows shows "Windows protected your PC" the first time, because the program is new and not
+signed: click "More info" and then "Run anyway". The program finds Factorio in Steam by itself. Otherwise it asks where `factorio.exe` is
+(in `bin\x64` of the Factorio folder). To use another Factorio, drop its folder on the program.
 
-**Linux**: run `./factorio-freecam`, or `./factorio-freecam path/to/factorio`.
+**Linux**: run `./factorio-freecam`. If it does not find Factorio: `./factorio-freecam path/to/factorio`.
 
-**Steam**: start Factorio with this program, not from Steam. It is in `steamapps/common/Factorio` in the
-Steam library. If Steam is not running, the game says so and works anyway.
+**Steam**: start Factorio with this program, not from Steam. If Steam is not running, the game says so and works anyway.
 
-Then start a replay as usual: Load game -> play button on the save. Only saves with a replay have this button (a setting when a
-new map is made). The timeline appears at the bottom of the screen. Start the game normally when you are not watching replays.
+**Watch a replay**: Load game -> select the save -> the small play button above the picture. The button is only there if "Record
+replay" was on when the map was made. The timeline appears at the bottom of the screen.
+
+Factorio only plays a replay in the version it was recorded with and with the same mods. To change the version in Steam: right click on
+Factorio -> Properties -> Game Versions & Betas. Steam has only some of the old versions; factorio.com has all of them.
 
 **A replay from somebody else**: drop the file on `factorio-freecam.exe`, or run `./factorio-freecam replay.zip` (needs python3). This puts
-it in your saves. Factorio only plays a replay in the version it was recorded with and with the same mods. If you have
-another version, the program tells you which one is needed. In Steam: right click on Factorio -> Properties -> Game
-Versions & Betas. Steam has only some of the old versions; factorio.com has all of them.
+it in your saves and starts Factorio; then open it as above. If it needs another version of Factorio, the program tells you which one.
 
 **Try it with a world record**: [RSNG_WR_3_13_49_demo.zip](https://github.com/Thue/factorio-replay-freecam/releases/download/v1.1/RSNG_WR_3_13_49_demo.zip)
-(216 MB) is the RSNG+ world record of 3:13:49. Checkpoints are included, so you can jump around in it at once. Open it as described
-above; do not unpack it. It needs Factorio **2.0.77** with Space Age.
-
-Windows shows "Windows protected your PC" the first time, because the program is new and not signed: click
-"More info" and then "Run anyway". Microsoft Defender itself found nothing wrong in our test. The program
-works by loading a library into the game, which some other antivirus programs may dislike. If you would
-rather not run the binaries, build them yourself (see below).
+(216 MB) is the RSNG+ world record of 3:13:49, with checkpoints, so you can jump around in it at once. Do not unpack it: open it like a
+replay from somebody else. It needs Factorio **2.0.77** with Space Age.
 
 ## Timeline
 
@@ -53,34 +45,36 @@ rather not run the binaries, build them yourself (see below).
 | Ctrl+Shift+F9 / F10 | previous / next mark |
 | F8 | hide / show the timeline |
 
-While a replay plays, a checkpoint (a save) is made every minute of the replay, or less often if they would not fit in the
-limits below. A jump loads the last checkpoint before that moment
-and simulates the rest. The lighter parts of the timeline have checkpoints: jumps there take seconds. The first jump far
-ahead has to simulate everything until there, which can take long for a large base; after that it is quick too. For a long
-run: click near the end and leave it alone for a while. After a slow jump the replay waits until you click or press Space.
+While a replay plays, the program saves a checkpoint every minute of the replay, or less often if the disk space is limited. A jump
+loads the last checkpoint before that moment and simulates the rest. The lighter parts of the timeline have checkpoints: jumps there
+take seconds. The first jump far ahead has to simulate everything until there, which can take long for a large base. For a long
+run: click near the end and leave it alone for a while. After a slow jump the replay is paused: press Space or click the message to go on.
 
-On Linux the checkpoints are saved in the background, by a copy of the game that needs some memory for a few seconds (about
-1 GB extra for a very large base). On Windows the game stops for a moment for each one.
+On Windows the game stops for a moment for each checkpoint. On Linux they are saved in the background, which needs up to about 1 GB
+more memory for a large base.
 
-**Sharing**: "Share..." above the timeline (move the mouse there) saves a copy of the replay with some checkpoints in it.
-You choose how many. The moments you marked are always included. It is a normal save, also for people without this program; with it, they
-can jump to these moments at once. Checkpoints from somebody else are only used for their file, never for your own copy of the same
-replay. They could show something that never happened, so to verify a run, play it from the start without them.
+**Right after your own run**: your autosaves are checkpoints too. When you open a replay, the program looks in your saves folder for
+autosaves and other saves of the same run, and you can jump there at once, without simulating everything first. For a speedrun:
+
+- Turn on autosaves in Factorio's settings, every 5 or 10 minutes. For a very large base choose a shorter time: jumps are then faster.
+- Factorio only keeps the last 3. To keep more, close Factorio and set `autosave-slots=100` in `config.ini`, without the `;` in front. The
+  file is in `%appdata%\Factorio\config` on Windows and in `~/.factorio/config` on Linux, or in `config` in the game's folder if you use the zip version.
+- Save at the end, and open the replay once before your next runs: the program then copies the autosaves, which Factorio overwrites sooner or later.
+
+**Sharing**: "Share..." above the timeline (move the mouse there; it appears when there are checkpoints) saves a copy of the replay with
+some checkpoints in it. You choose how many. The moments you marked are always included. People who have this program can jump to those
+checkpoints at once. For everybody else it is a normal save with a normal replay.
 
 **Disk space**: checkpoints of a large run take many GB: at most 20 GB for each replay, and 5 GB of the disk always stay
-free. Above the timeline you see how much is used; click there to open the folder (`replay-checkpoints`, next to your
-saves). Nothing is deleted automatically: delete what you do not need any more. Your marks are in the same
+free (you can change both, see [Settings](#settings)). Move the mouse to the timeline to see how much is used; click that text to open the folder
+(`replay-checkpoints`, next to your saves). Nothing is deleted automatically: delete what you do not need any more. Your marks are in the same
 folders, in `marks.txt`: keep that file if you want to keep them. Your own saves are never changed.
-
-Environment variables: `SEEK_MAX_GB` (20) and `SEEK_FREE_GB` (5), the limits above; `SEEK_EVERY` (60), seconds between
-checkpoints; `SEEK_DIR`, another folder for them; `SEEK_WAIT` (3), wait for Space after jumps that took longer (seconds, `never` or
-`always`); `SEEK_FORK=0`, do not save in the background (Linux).
 
 ## Camera
 
 | Input | Action |
 |---|---|
-| WASD / arrows | move the camera (detaches it from the player); Shift = 3x faster |
+| WASD / arrows | move the camera, which then no longer follows the player ("detached"); Shift = 3x faster |
 | right or middle mouse drag | move the camera |
 | mouse wheel | zoom (while detached) |
 | point at something | show its info panel on the right: contents of chests and platform hubs, recipes, status (while detached) |
@@ -88,26 +82,45 @@ checkpoints; `SEEK_DIR`, another folder for them; `SEEK_WAIT` (3), wait for Spac
 | click in the Surfaces list (top left) | go to that planet or platform |
 | Page Up / Page Down | previous / next surface (planets, platforms) |
 | Home | jump to the player, stay detached |
-| E | show / hide what belongs to the player: windows, held item, placement preview, cursor messages, damage flash, info panel and overlays of what the player points at, remote view frame (hidden by default while detached) |
+| E | show / hide the player's own windows, held item, messages and overlays (hidden by default while detached) |
 | F | toggle between following the player and free camera |
 
 The Surfaces list is shown as soon as there is more than one surface. Its "Add space platform" and
 space map buttons do nothing.
 
-The normal replay controls (speed, player selection) still work. The minimap
-follows the free camera, on other surfaces too; areas the player's force has not charted are black.
-The quickbar, shortcut bar and research panel keep showing the recorded player's. While that player is
-in remote view, the "Add tag" / "Add ping" buttons under the minimap appear too.
+The normal replay controls (speed, player selection) still work. The minimap follows the free camera too. Areas that the game never
+generated are black, on the minimap also those that the player has not charted.
 
-Environment variables: `FREECAM_SPEED` (pan speed in pixels/s, default 1200),
-`FREECAM_DRAG_SCALE` (default 1; set it if dragging does not track the cursor on a scaled display).
+## Settings
+
+These are environment variables. On Linux put them in front of the command: `SEEK_MAX_GB=50 ./factorio-freecam`. On Windows open a
+command prompt, run for example `setx SEEK_MAX_GB 50`, close that window, and start the program again. This stays set until you change it.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `SEEK_MAX_GB` | 20 | most disk space for the checkpoints of one replay, in GB |
+| `SEEK_FREE_GB` | 5 | disk space that checkpoints leave free, in GB |
+| `SEEK_EVERY` | 60 | seconds of the replay between checkpoints |
+| `SEEK_DIR` | `replay-checkpoints`, next to your saves | folder for the checkpoints |
+| `SEEK_WAIT` | 3 | after a jump that took longer than this many seconds, the replay is paused until you press Space. Also `never` or `always` |
+| `SEEK_FORK` | 1 | Linux: save checkpoints in the background. 0 turns this off |
+| `FREECAM_SPEED` | 1200 | speed of the camera with the keys, in pixels per second |
+| `FREECAM_DRAG_SCALE` | 1 | change this if dragging with the mouse does not follow the cursor on a scaled display |
+| `FACTORIO_DIR` | found automatically | Linux: folder of the Factorio to start |
 
 ## How it works
 
-A library is loaded into the game: with `LD_PRELOAD` on Linux, by `factorio-freecam.exe` on Windows. No
-game file or save is changed. It finds these functions by name, in the symbol table of the Linux binary or
-in `factorio.pdb` on Windows, and hooks them in memory (some have other names or are split differently on
-Windows, see `src/win_init.h`):
+This cannot be a normal mod: a replay ignores live input, and only plays with exactly the mods it was recorded with.
+
+Instead, a library is loaded into the game: with `LD_PRELOAD` on Linux, by `factorio-freecam.exe` on Windows. No
+game file or save is changed. The library finds the game's functions by name, in the symbol table of the Linux binary or
+in `factorio.pdb` on Windows, and hooks them in memory. Some have other names or are split differently on
+Windows, see `src/win_init.h`.
+
+### Camera
+
+The simulation runs from the recorded inputs and never looks at where our camera is. Biters, platform hubs
+etc. therefore behave as they did for the recorded player, not as if you were standing there. These functions are hooked:
 
 - `ReplayGui::logic` runs only during a replay, so it tells us when to be active.
 - `GameView::calculateSurfaceView() const` returns the surface, position and zoom to draw.
@@ -148,33 +161,26 @@ Windows, see `src/win_init.h`):
 - A save with a replay contains the state at the start (`level-init.dat`) and the recorded inputs (`replay.dat`). For a jump
   it writes a temporary save with the state of a checkpoint as the start and the inputs from there on, and has the game
   load it with `Scenario::loadReplayFactory`. The game's checksums in the inputs stay, so a difference would be noticed.
+- The player's own saves contain the same as a checkpoint. One belongs to the replay if it began with the same map and its recorded
+  inputs are exactly the beginning of the replay's.
 - `BlueprintLibrary::onPlayerJoinGame` marks the player's blueprint library as not yet synchronised, and the recorded
   synchronisation is at the start of the replay. One instruction of it is left out while a checkpoint is loaded.
 - `GuiRenderer::prepare` draws the timeline with the game's own functions and font.
 - Shared checkpoints are in the save as `replay-checkpoints/checkpoints.zst` (compressed together with
   [zstd](https://github.com/facebook/zstd), in `src/seek/zstd`), which the game ignores.
 
-### Camera
-
-The simulation runs from the recorded inputs and never reads this value. Biters, platform hubs
-etc. therefore behave as they did for the recorded player, not as if you were standing there.
-
-A mod cannot do this: replays ignore live input, and adding a mod invalidates the replay.
-
 ## Limits
 
 - Windows and Linux on x86-64 only, no macOS.
-- A replay has to be played in the version and with the mods it was recorded with. This is a limit of Factorio.
-- The timeline makes checkpoints of what your game simulates. If a replay goes wrong there ("desync"), it says so.
+- If the replay itself goes wrong ("desync"), the program says so.
 - When Factorio shows its victory window, a jump past it waits until you close that window.
 - A Factorio update can break it. If functions are missing or look different it says so and the game runs
   normally. On Windows the data layout is read from `factorio.pdb`. On Linux a changed layout would
   not be detected and could crash the game.
-- On Windows, messages go to `replay_freecam.log` next to the program.
-- Areas the game never generated are black.
+- If something does not work on Windows: messages of the program are in `replay_freecam.log` next to it.
 
 ## Build
 
-Linux: `make` (needs gcc and g++). Release archives for both systems, on Linux:
+On Linux: `make` (needs gcc and g++). Release archives for both systems, also on Linux:
 `python3 -m venv v && . v/bin/activate && pip install ziglang==0.17.1 && make dist`. The published archives are built from this source by GitHub
 (`.github/workflows/release.yml`).

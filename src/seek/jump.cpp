@@ -441,8 +441,35 @@ static void open_folder(const Path &p) {
 #endif
   LOG("opening %s", p.u8string().c_str());
 }
+#ifdef _WIN32
+static unsigned long process_id() { return GetCurrentProcessId(); }
+#else
+static unsigned long process_id() { return getpid(); }
+#endif
+// Two games may show the same replay. The end must be ".zip", otherwise the game adds it when it saves.
+static Path temporary(const char *what) { return replay->store / (std::string(what) + "-" + std::to_string(process_id()) + ".zip"); }
+// Autosaves and other saves of this run become checkpoints, in the background: copying many of them takes some seconds.
+static std::shared_ptr<Job> finding; static std::string found_text;
+static void find_saves(const Path &saves) {
+  auto job = std::make_shared<Job>(); auto r = std::make_shared<seek::Replay>(*replay); std::vector<Path> folders{r->path.parent_path()}; if (!saves.empty()) folders.push_back(saves);
+  auto tmp = temporary("found"); finding = job;
+  std::thread([job, r, folders, tmp] {
+    double t0 = now(); size_t n = 0;
+    try { n = r->adopt(folders, tmp, job->count, job->cancel); } catch (const std::exception &e) { LOG("looking for saves of this run: %s", e.what()); }
+    job->done = n; LOG("saves of this run: %zu used as checkpoints, %zu without space for them, %.2f s", n, job->count, now() - t0); job->finished = true;
+  }).detach();
+}
+static void look_at_found() {
+  if (finding && finding->finished) {
+    size_t n = finding->done, left = finding->count; finding.reset(); if (n) replay->count();
+    if (n) found_text = "Found " + std::to_string(n) + (n == 1 ? " save" : " saves") + " of this run: you can jump there at once"; else if (left) found_text = "Found saves of this run";
+    if (left) found_text += ". No space for " + std::to_string(left) + " of them";
+  }
+  if (!found_text.empty() && notice.empty()) { tell(found_text); found_text.clear(); }       // one message after the other
+}
 // The user opens a replay.
 static void drop_copy(); static void look_at_copy(bool);
+static uint64_t loaded_from;                     // the checkpoint with which the running game began
 static uint8_t *load(const GamePath &path, const GamePath &temp) {
   static bool first = true;
   if (first) {                                   // before the free camera does it, to see clicks first
@@ -451,15 +478,13 @@ static uint8_t *load(const GamePath &path, const GamePath &temp) {
     L->as<bool (*)(int (*)(void *, uint8_t *), void *)>(L->add_watch)(on_event, nullptr);
 #endif
   }
-  look_at_copy(false); drop_copy(); sharing.open = false; naming = false; take_asked(); state = NONE; shown_end = before = 0; noted = at_end = waiting = loading = bad_state = no_space = false; failures = 0; last_made = named = 0; player = connected = 0; refused.clear(); take_asked(); disk_until = 0; replay.reset();
+  if (finding) { finding->cancel = true; finding.reset(); }
+  found_text.clear(); look_at_copy(false); drop_copy(); sharing.open = false; naming = false; take_asked(); state = NONE; shown_end = before = 0; noted = at_end = waiting = loading = bad_state = no_space = false; failures = 0; last_made = named = loaded_from = 0; player = connected = 0; refused.clear(); take_asked(); disk_until = 0; replay.reset();
 #ifndef _WIN32
   if (const char *s = getenv("SEEK_DIR")) folder = s;
 #endif
-  Path where = folder;
-  if (where.empty()) {                            // next to "saves"; `temp` is <the game's own folder>/temp/...
-    Path t = temp.get();
-    for (Path p = t; p.has_relative_path(); p = p.parent_path()) if (p.filename() == "temp") { where = p.parent_path() / "replay-checkpoints"; break; }
-  }
+  Path where = folder, saves, t = temp.get();     // next to "saves"; `temp` is <the game's own folder>/temp/...
+  for (Path p = t; p.has_relative_path(); p = p.parent_path()) if (p.filename() == "temp") { saves = p.parent_path() / "saves"; if (where.empty()) where = p.parent_path() / "replay-checkpoints"; break; }
   uint8_t *s = orig_load(path, temp);
   try {
     replay.reset(); if (where.empty()) throw std::runtime_error("no folder for checkpoints found (SEEK_DIR sets one)");
@@ -472,6 +497,7 @@ static uint8_t *load(const GamePath &path, const GamePath &temp) {
     } catch (const std::exception &e) { replay->count(); tell(std::string("Cannot use the checkpoints in this save: ") + e.what()); }
     LOG("%s: %zu checkpoints, %llu MB in %s", shown_name(path.get()).c_str(), replay->points.size(), (ull)replay->bytes / 1000000, replay->store.u8string().c_str());
     if (first_use && notice.empty() && max_bytes) tell("Seeking saves checkpoints on your disk, up to " + gb(max_bytes) + " for each replay. They are never deleted automatically");
+    if (max_bytes) find_saves(saves);
   } catch (const std::exception &e) { LOG("no seeking in this replay: %s", e.what()); }
   return s;
 }
@@ -480,13 +506,6 @@ static void no_more(const char *why) {
   enough_space = false;
   tell(std::string(why) + ": no more checkpoints. They use " + gb(replay->all) + " in " + replay->store.parent_path().u8string());
 }
-#ifdef _WIN32
-static unsigned long process_id() { return GetCurrentProcessId(); }
-#else
-static unsigned long process_id() { return getpid(); }
-#endif
-// Two games may show the same replay. The end must be ".zip", otherwise the game adds it when it saves.
-static Path temporary(const char *what) { return replay->store / (std::string(what) + "-" + std::to_string(process_id()) + ".zip"); }
 static uint64_t checkpoint_size() {
   std::error_code ec; uint64_t size = replay->save_size;
   if (!replay->points.empty()) if (auto n = std::filesystem::file_size(replay->file(*replay->points.rbegin()), ec); !ec) size = std::max<uint64_t>(size, n);
@@ -643,7 +662,7 @@ static Loaded load_checkpoint(void *app, uint8_t *&scenario, uint64_t to) {
   L->as<void (*)(void *, void *)>(L->push_state)(app, s);
   if (to) { std::error_code ec; std::filesystem::remove(save, ec); }
   LOG("loaded tick %llu: %.2f s files, %.2f s closing, %.2f s loading", (ull)tick(scenario), t1 - t0, t2 - t1, now() - t2);
-  last_save = to; gui_seen = now();              // gui_seen: for clicks made during the loading
+  last_save = loaded_from = to; gui_seen = now();              // gui_seen: for clicks made during the loading
   return OK;
 }
 
@@ -775,6 +794,7 @@ static void process(void *self, void *app) {
   if (waiting && !state) waiting = speed_of(scenario)[L->speed_paused];             // (or the user clicked on "play")
   if (state) gui_seen = now();
   static double marks_read; if (now() - marks_read > 5 && !named) { marks_read = now(); replay->read_marks(); }      // the user may edit them
+  look_at_found();
   static double counted;                                      // the user may delete files, or make space
   if (now() - counted > 10 && !state && (no_space || over_disk())) {
     counted = now(); replay->count();
@@ -807,6 +827,7 @@ static void process(void *self, void *app) {
     })) {                                                    // desynchronised, or an error in a mod
       more = false; was_paused = bad_state = true;
       if (copy.pid && tick(scenario) >= copy.tick && tick(scenario) <= copy.tick + 60) drop_copy();
+      if (loaded_from && tick(scenario) <= loaded_from + 60) { replay->refuse(loaded_from); loaded_from = 0; }      // not the state that it should have been
       if (last_made && tick(scenario) >= last_made && tick(scenario) <= last_made + 60) { replay->refuse(last_made); last_made = 0; }      // the checksum that failed is about the tick before
       tell("The replay has an error here, so it does not go on exactly as it was played");
     }

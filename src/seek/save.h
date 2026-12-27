@@ -328,7 +328,7 @@ public:
   // A temporary file (saving-123.zip, start-123.zip). A game that crashed leaves them behind.
   static bool unfinished(const fs::path &p) {
     std::string s; auto name = p.filename().native(); for (auto c : name) s += c > 0 && c < 127 ? (char)c : '?';
-    size_t k = s.rfind("saving-", 0) == 0 ? 7 : s.rfind("start-", 0) == 0 || s.rfind("share-", 0) == 0 ? 6 : 0, e = s.find_first_not_of("0123456789", k);
+    size_t k = s.rfind("saving-", 0) == 0 ? 7 : s.rfind("start-", 0) == 0 || s.rfind("share-", 0) == 0 || s.rfind("found-", 0) == 0 ? 6 : 0, e = s.find_first_not_of("0123456789", k);
     return k && e != k && e != std::string::npos && (s.substr(e) == ".zip" || s.substr(e) == ".zip.tmp" || s.substr(e) == ".tmp.zip");
   }
   // Another game may use the same folder, or the user deletes something there, so this is called often. Temporary files count too.
@@ -403,21 +403,23 @@ public:
     return n ? std::max(end / 2, every) : 0;
   }
 
-  // replay.dat from this tick on, without the checksum of the tick itself: that one is about the tick before, which the game will not have seen.
-  Bytes inputs_from(uint64_t tick) const {
-    uint64_t first = tick / 60 * 60; size_t a0, a1, b0, b1;
+  // Where in replay.dat the inputs from this tick on begin, without the checksum of the tick itself: that one is about the tick before, which the game will not have seen.
+  // `sum`: length of that checksum, 0 if there is none in this tick.
+  size_t inputs_at(uint64_t tick, size_t *sum = nullptr) const {
+    uint64_t first = tick / 60 * 60; size_t a0, a1, b0, b1; if (sum) *sum = 0;
     if (!checksum(first, a0, a1) || !checksum(first + 60, b0, b1)) throw Error("the tick is outside the replay");
-    if (tick == first) return Bytes(data.begin() + a1, data.end());
+    if (tick == first) { if (sum) *sum = a1 - a0; return a1; }
     for (size_t p = a1 + 1; p < b0 + 2 && p + 8 <= data.size(); p++) {
       uint64_t t = rd<uint64_t>(&data[p]);
       if (t < tick || t > first + 60) continue;
       bool wide = p >= a1 + 3 && data[p - 3] == 0xff && data[p - 1] < 4;                        // type: 1 byte, or ff and u16
-      return Bytes(data.begin() + p - (wide ? 3 : 1), data.end());
+      return p - (wide ? 3 : 1);
     }
     throw Error("no inputs after the tick");
   }
+  Bytes inputs_from(uint64_t tick) const { return Bytes(data.begin() + inputs_at(tick), data.end()); }
   // Not in the last, incomplete second of the replay: it has no checksum after it.
-  bool usable(uint64_t tick) const { try { inputs_from(tick); return true; } catch (const Error &) { return false; } }
+  bool usable(uint64_t tick) const { try { inputs_at(tick); return true; } catch (const Error &) { return false; } }
   // The replay's save, but starting with the state of a checkpoint.
   void start_at(uint64_t tick, const fs::path &out) const {
     std::vector<std::pair<std::string, std::vector<Bytes>>> x;
@@ -427,6 +429,38 @@ public:
     } catch (const Error &e) { throw BadCheckpoint(e.what()); }
     check();
     Save(path).write_as(out, x);
+  }
+
+  // ---- the player's own saves of this run ----
+  // An autosave has the same contents as a checkpoint. It belongs to this replay if the map was the same at the start and all inputs recorded until
+  // then are the beginning of this replay's: not so if the player loaded an older save afterwards, or in another run.
+  static uint64_t tick_of(Save &s) {                             // it follows the pictures for the end of the game
+    auto *x = s.find("level.dat0"); if (!x) throw Error("no map in the save");
+    Bytes b = zlib_decompress(Save::unpack(*x, s.packed(*x))); static const char name[] = "/defeat.png"; auto e = b.begin() + std::min<size_t>(b.size(), 20000), p = std::search(b.begin(), e, name, name + 11);
+    if (e - p < 20 || p[11] > 1) throw Error("cannot find the tick in the save");
+    return rd<uint64_t>(&p[12]);
+  }
+  // Makes checkpoints from the saves in these folders; the saves themselves stay as they are. Returns how many; `left_out`: too little space for them. `tmp`: a file to work with.
+  size_t adopt(const std::vector<fs::path> &folders, const fs::path &tmp, size_t &left_out, const std::atomic<bool> &cancel) {
+    left_out = 0; Save own(path); const Entry *start = own.find("level-init.dat"); std::map<uint64_t, fs::path> found; std::set<fs::path> seen; if (!start) return 0;
+    for (auto &folder : folders) if (seen.insert(folder).second) each(folder, [&](auto &d) {
+      const fs::path &p = d.path(); if (cancel || p.extension() != ".zip" || p.stem().extension() == ".tmp" || !d.is_regular_file()) return;
+      Save s(p); auto *a = s.find("level-init.dat"), *r = s.find("replay.dat");      // most saves are of other games: only their list of files is read
+      if (!a || !r || a->crc != start->crc || a->size != start->size || r->size >= data.size()) return;
+      Bytes b = s.read("replay.dat", data.size()); if (memcmp(b.data(), data.data(), b.size())) return;
+      uint64_t t = tick_of(s); size_t sum, at = inputs_at(t, &sum); std::error_code ec; fs::path refused = file(t); refused.replace_extension(".bad");
+      if (t >= 60 && (b.size() == at || b.size() + sum == at) && !fs::exists(file(t), ec) && !fs::exists(refused, ec)) found[t] = p;
+    });
+    size_t done = 0; fs::create_directories(store); count();
+    for (auto i = found.rbegin(); i != found.rend() && !cancel; ++i) try {      // the late ones first: going there without them takes longest
+      Save s(i->second); std::vector<const Entry *> x; uint64_t n = 0;
+      for (auto &f : s.files) if ((f.name.rfind("level.dat", 0) == 0 && f.name.find_first_not_of("0123456789", 9) == f.name.npos && f.name.size() > 9) || f.name == "script.dat") { x.push_back(&f); n += f.packed; }
+      if (room() < bytes + n) { left_out++; continue; }
+      { Zip z(tmp); for (auto *f : x) { Bytes b = s.packed(*f); z.add("c/" + f->name, f->method, f->crc, f->packed, f->size, {&b}); } z.finish(); }
+      if (Save c(tmp); tick_of(c) != i->first) continue;          // (overwritten meanwhile)
+      fs::rename(tmp, file(i->first)); bytes += n; available -= std::min(available, n); done++;
+    } catch (const std::exception &) {}
+    std::error_code ec; fs::remove(tmp, ec); return done;
   }
 
   // ---- a replay with checkpoints in it, for others ----
