@@ -15,7 +15,7 @@ Download the archive for your system from [Releases](https://github.com/Thue/fac
 
 **Windows**: run `factorio-freecam.exe`. Windows shows "Windows protected your PC" the first time, because the program is new and not
 signed: click "More info" and then "Run anyway". The program finds Factorio in Steam by itself. Otherwise it asks where `factorio.exe` is
-(in `bin\x64` of the Factorio folder). To use another Factorio, drop its folder on the program.
+(in `bin\x64` of the Factorio folder). To use another Factorio, drop its folder on the program: it remembers that one.
 
 **Linux**: run `./factorio-freecam`. If it does not find Factorio: `./factorio-freecam path/to/factorio`.
 
@@ -106,7 +106,7 @@ command prompt, run for example `setx SEEK_MAX_GB 50`, close that window, and st
 | `SEEK_FORK` | 1 | Linux: save checkpoints in the background. 0 turns this off |
 | `FREECAM_SPEED` | 1200 | speed of the camera with the keys, in pixels per second |
 | `FREECAM_DRAG_SCALE` | 1 | change this if dragging with the mouse does not follow the cursor on a scaled display |
-| `FACTORIO_DIR` | found automatically | Linux: folder of the Factorio to start |
+| `FACTORIO_DIR` | found automatically | only on Linux: folder of the Factorio to start. On Windows, drop that folder on the program instead |
 
 ## How it works
 
