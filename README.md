@@ -40,6 +40,8 @@ described in "A replay from somebody else" above. It needs Factorio **2.0.77** w
 |---|---|
 | click on the timeline | go there |
 | F9 / F10 | 10 seconds back / forward; with Shift 1 minute; with Ctrl the previous / next checkpoint |
+| , / . (right of M) | one tick (1/60 second) back / forward, and pause; with Shift 5 ticks, with Ctrl 60 (one second) |
+| Shift+F8 | hide / show the buttons for single ticks |
 | F7 | mark this moment: the replay pauses, type a name, then Enter (Escape: no mark). With the mouse on a mark: change its name |
 | Shift+F7 | remove the mark under the mouse, or at this time |
 | Ctrl+Shift+F9 / F10 | previous / next mark |
@@ -48,7 +50,10 @@ described in "A replay from somebody else" above. It needs Factorio **2.0.77** w
 While a replay plays, the program saves a checkpoint every minute of the replay, or less often if the disk space is limited. A jump
 loads the last checkpoint before that moment and simulates the rest. The lighter parts of the timeline have checkpoints: jumps there
 take seconds. The first jump far ahead has to simulate everything until there, which can take long for a large base. For a long
-run: click near the end and leave it alone for a while. After a slow jump the replay is paused: press Space or click the message to go on.
+run: click "Prepare all..." above the timeline (move the mouse there) and leave it alone for a while. It makes the checkpoints for the whole replay. After a slow jump the replay is paused: press Space or click the message to go on.
+
+With the mouse on the timeline you see a picture of that moment, if there is a checkpoint near it. Going one tick back can take some
+seconds with a large base, as the game cannot run backwards: it loads a checkpoint and simulates up to there.
 
 On Windows the game stops for a moment for each checkpoint. On Linux they are saved in the background, which needs up to about 1 GB
 more memory for a large base.
@@ -103,6 +108,7 @@ command prompt, run for example `setx SEEK_MAX_GB 50`, close that window, and st
 | `SEEK_EVERY` | 60 | seconds of the replay between checkpoints |
 | `SEEK_DIR` | `replay-checkpoints`, next to your saves | folder for the checkpoints |
 | `SEEK_WAIT` | 3 | after a jump that took longer than this many seconds, the replay is paused until you press Space. Also `never` or `always` |
+| `SEEK_PICTURES` | 1 | save a picture with each checkpoint, for the timeline. 0 turns this off |
 | `SEEK_FORK` | 1 | Linux: save checkpoints in the background. 0 turns this off |
 | `FREECAM_SPEED` | 1200 | speed of the camera with the keys, in pixels per second |
 | `FREECAM_DRAG_SCALE` | 1 | change this if dragging with the mouse does not follow the cursor on a scaled display |

@@ -19,8 +19,10 @@ struct Layout {
   Fn join; int join_reset = 0;                                  // the instruction, see join.h, and its length
   Fn eh_personality, eh_resume, eh_begin, eh_end;               // the game's own exception handling
   Fn fmain_, clean_garbage, global, vt_ingame, vt_input, vt_replay_gui, gui, premultiply, ticks_ns;
+  Fn save_picture, sprite, sprite_dtor, package_path, draw_image, vt_image;    // pictures of the checkpoints; not important
+  Fn set_volume, get_volume, is_muted, vt_sound, vt_cutscene;        // the master volume; a player who watches the intro; not important
   Fn start_text, text_active, focus;                 // SDL 3: text events; not important
-  bool sdl3 = false;
+  bool sdl3 = false, picture_of_game = false;
   // offsets
   int g_scenario = -1, g_paths = -1, p_temp = -1, g_garbage = -1, scenario_size = -1, s_game = -1, s_input = -1, s_flag_if = -1, s_flag = -1,
       game_handler = -1, game_speed = -1, game_map = -1, m_tick = -1, speed_paused = -1, speed_value = -1, gui_game = -1, gui_label = -1,
@@ -81,6 +83,9 @@ struct Layout {
       {"global", &global}, {"_ZTV6InGame", &vt_ingame}, {"_ZTV17ReplayInputSource", &vt_input}, {"_ZTV9ReplayGui", &vt_replay_gui},
       {"_ZN4agui3Gui8instanceE", &gui}, {"_ZN4agui5Color16premultiplyAlphaE", &premultiply},
       {"SDL_GetTicksNS_REAL", &ticks_ns}, {"SDL_GetTicksNS", &ticks_ns},
+      {"_ZN8Scenario18savePreviewPictureERKN10Filesystem4PathEP6Player", &save_picture}, {"_ZN6SpriteC2ERK11PackagePathRK13BitmapOptions", &sprite}, {"_ZN11PackagePathC2EON10Filesystem4PathE", &package_path}, {"_ZN6SpriteD2Ev", &sprite_dtor},
+      {"_ZN11GuiGraphics21drawScaledImageRegionEPKN4agui5ImageERKNS0_5PointERKNS0_9DimensionERKNS0_9RectangleERKf9NamedBoolI15InvertColorsTagE", &draw_image}, {"_ZTV8GuiImage", &vt_image},
+      {"_ZN17SoundInterfaceSDL15setMasterVolumeEfb", &set_volume}, {"_ZNK17SoundInterfaceSDL15getMasterVolumeEv", &get_volume}, {"_ZNK17SoundInterfaceSDL13isMasterMutedEv", &is_muted}, {"_ZTV17SoundInterfaceSDL", &vt_sound}, {"_ZTV18CutsceneController", &vt_cutscene},
       {"SDL_StartTextInput_REAL", &start_text}, {"SDL_TextInputActive_REAL", &text_active}, {"SDL_GetKeyboardFocus_REAL", &focus}};
     auto *eh = (const Elf64_Ehdr *)file;
     if (len < sizeof *eh || memcmp(eh->e_ident, ELFMAG, SELFMAG) || eh->e_ident[EI_CLASS] != ELFCLASS64 || !eh->e_shoff ||
@@ -101,7 +106,7 @@ struct Layout {
       }
     }
     for (auto &[n, f] : names)
-      if (!f->p && f != &start_text && f != &text_active && f != &focus && f != &update_input && f != &update_handler && f != &ticks_ns && f != &add_watch && f != &fmain_ && f != &clean_garbage && f != &run_replay && f != &quick_bars && f != &select_player && f != &set_index && f != &eh_personality && f != &eh_resume && f != &eh_begin && f != &eh_end) { error = "no " + n; return false; }
+      if (!f->p && f != &start_text && f != &text_active && f != &focus && f != &update_input && f != &update_handler && f != &ticks_ns && f != &add_watch && f != &fmain_ && f != &clean_garbage && f != &run_replay && f != &quick_bars && f != &select_player && f != &set_index && f != &eh_personality && f != &eh_resume && f != &eh_begin && f != &eh_end && f != &save_picture && f != &set_volume && f != &get_volume && f != &is_muted && f != &vt_sound && f != &vt_cutscene && f != &sprite && f != &sprite_dtor && f != &package_path && f != &draw_image && f != &vt_image) { error = "no " + n; return false; }
     if (!run_replay) run_replay = fmain_;                                         // before 2.0.7x the compiler put it in there
     if (!run_replay) return fail("no MainTasks::runReplay");
     if (!add_watch) return fail("no SDL_AddEventWatch");
@@ -165,6 +170,8 @@ struct Layout {
     if (find(quick_bars, 0, "49 8b 8f {4} 4c 8d 89 {4} 0f b6", v) >= 0) g_settings = v[0], quick_rows = v[1];             // 2.0
     else if (find(quick_bars, 0, "be {4} 48 03 b2 {4} 80 78 .. 00", v) >= 0) g_settings = v[1], quick_rows = v[0];         // 2.1
     if (!(join_reset = find_reset(join.p, join.size, 0x38))) return fail("the blueprint library");
+    // The compiler changed what savePreviewPicture gets: the game instead of the scenario. Its first field shows which one it is.
+    if (find(save_picture, 0, "48 8b 9f {4}", v) < 0 || (v[0] != game_player && v[0] != s_game)) save_picture = {}; else picture_of_game = v[0] == game_player;
     if (!eh_resume || !eh_begin || !eh_end) eh_personality = {};
     for (int o : {game_player, map_players, g_scenario, g_paths, s_game, s_input, g_garbage, gui_game, game_speed, speed_paused, speed_value, gui_label, m_tick, game_map})
       if (o <= 0 || o > 0x4000) return fail("an offset is out of range");

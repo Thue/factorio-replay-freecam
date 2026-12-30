@@ -37,6 +37,7 @@ typedef double Scaled;                           // GuiConstants::getScaled
 #include <spawn.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -152,13 +153,29 @@ static size_t player, connected;                 // which player the user wants 
 static int settling;                             // frames until the game's view of the first player exists, after loading
 static std::vector<uint64_t> refused;            // checkpoints that the game could not load. Their fault only if it can load another one
 static int failures;                                       // checkpoints that could not be saved, in a row
-static bool was_paused, at_end; static double was_speed;   // at_end: paused by us, not by the user
-static uint64_t start_for(uint64_t t) { auto p = replay->points.upper_bound(t); return p == replay->points.begin() ? 0 : *--p; }     // the checkpoint for it
+static bool was_paused, at_end, play_clicked; static double was_speed;   // at_end: paused by us, not by the user; play_clicked: during a jump
+static uint64_t start_for(uint64_t t) {                     // the checkpoint for it
+  auto p = replay->points.upper_bound(t); uint64_t c = p == replay->points.begin() ? 0 : *--p; return replay->near_tick <= t ? std::max(c, replay->near_tick) : c;
+}
+static const uint64_t JUST_OPENED = -1; static uint64_t first_tick;      // where the replay starts: later than 0 if it was recorded from a save
 static bool from_here(uint64_t t) { return t >= shown_tick && start_for(t) <= shown_tick + 300; }                    // on without loading one
 static void go(int64_t t, bool exact = false) {             // to a whole second, or exactly there: a checkpoint is useless for the ticks before it
   if (!shown_end) return;
   target = std::max<int64_t>(0, std::min<int64_t>(t, (int64_t)shown_end - (exact ? 1 : 60))); if (!exact) target = target / 60 * 60;
-  noted = noted || state == STEPPING; state = WANTED; loading = !from_here(target);
+  noted = noted || state == STEPPING; loading = !from_here(target); play_clicked = false;
+  if (state != DRAWN || loading) state = WANTED;              // (otherwise a key that is held down could keep it from ever moving on)
+}
+static uint64_t stepping_back;                              // going back in small steps: a temporary checkpoint so many ticks before makes the next ones quick. 0: not
+// "Prepare all": checkpoints for the whole replay, then back to where the user was.
+static struct { bool on; uint64_t back, gap; double started, was_speed; std::vector<std::pair<double, uint64_t>> pace; } prepare_all;      // gap: where the current part ends; pace: time and tick in the last seconds
+// No sound while it goes somewhere: it would only be noise. As the game's own "mute" for everything, but its settings do not change.
+static void mute(bool left = false) {                        // left: the user went to the main menu meanwhile
+  static bool muted; bool want = !left && (prepare_all.on || state); if (!want && !muted) return;
+  void *sound = field<void *>(global(), 0x10);                // the SoundInterface, in all versions; checked, as there may be none
+  if (!L->set_volume || !L->get_volume || !L->is_muted || !L->vt_sound || !sound || field<void *>(sound, 0) != L->vt_sound.p + VT) { static bool said; if (!said) LOG("cannot turn the sound off"); said = true; return; }
+  bool is = L->as<bool (*)(void *)>(L->is_muted)(sound); if (is == want) { if (!want) muted = false; return; }      // (perhaps the user's own setting: then it stays)
+  static float volume; if (want) volume = L->as<float (*)(void *)>(L->get_volume)(sound);      // before: it is 0 while the sound is off
+  L->as<void (*)(void *, float, bool)>(L->set_volume)(sound, volume, want); muted = want; if (getenv("SEEK_JUMP")) LOG("%s", want ? "sound off" : "sound on");
 }
 static int64_t position() { return state ? target : shown_tick; }
 static void to_next(const std::set<uint64_t> &c, int dir) {
@@ -170,11 +187,11 @@ static std::set<uint64_t> mark_ticks() { std::set<uint64_t> s; for (auto &m : re
 
 // ---- input ----
 // What the user asks for. Events come at any time, perhaps from another thread, so process() does it, at the start of a frame.
-enum Ask { CLICK, FORWARD, TO_CHECKPOINT, TO_MARK, RESUME, OPEN_FOLDER, MARK, UNMARK, LETTER, NAMED, SHARE, SHARE_MORE, SHARE_SAVE, SHARE_FOLDER, SHARE_CLOSE };
+enum Ask { CLICK, FORWARD, TO_CHECKPOINT, TO_MARK, RESUME, OPEN_FOLDER, MARK, UNMARK, LETTER, NAMED, SHARE, SHARE_MORE, SHARE_SAVE, SHARE_FOLDER, SHARE_CLOSE, FRAMES, PREPARE, STOP };
 static std::mutex asked_mutex; static std::vector<std::pair<Ask, int64_t>> asked;
 static void ask(Ask what, int64_t value = 0) { std::lock_guard<std::mutex> l(asked_mutex); asked.push_back({what, value}); }
 static auto take_asked() { std::lock_guard<std::mutex> l(asked_mutex); return std::exchange(asked, {}); }
-static bool visible = true;
+static bool visible = true, frames_row = true;           // frames_row: the buttons for single ticks
 static const bool testing = getenv("SEEK_JUMP"); static std::string told;       // the log says where things are on the screen
 static struct { float x, y; } mouse;
 static struct { int x, y, w, h, hit0, hit1; } bar;         // on the screen; hit: rows that react to the mouse
@@ -184,7 +201,7 @@ static struct { int x, y, w, h; } hint;                      // "Ready: ..." on 
 // The dialog for sharing: a copy of the replay with checkpoints in it. Another thread writes it, with its own copy of what it needs.
 struct Job { std::atomic<size_t> done{0}; std::atomic<bool> cancel{false}, finished{false}; size_t count = 0; std::string error; Path file; uint64_t size = 0; };      // the last three: when finished
 static struct { bool open; size_t count = 10; std::vector<uint64_t> chosen; uint64_t size; std::shared_ptr<Job> job; } sharing;
-static struct Button { int x, y, w, h; Ask what; int value; } buttons[8]; static int button_count;         // on the screen
+static struct Button { int x, y, w, h; Ask what; int value; } buttons[16]; static int button_count;         // on the screen
 static struct { int value; double since, last; } held;       // the mouse button is down on - or +
 static struct { int x, y, w, h; } share_box;
 static bool watching_replay() { return replay && shown_end && (now() - gui_seen < 1 || frames_without < 10); }
@@ -220,7 +237,8 @@ static int on_event(void *, uint8_t *e) {
     if (key == 64) { if (!repeat && !state) { if (mod & 3) ask(UNMARK); else { naming = visible = true; ask(MARK); } } memcpy(e, &ignored, 4); }
     if (key == 41 && sharing.open && !repeat) { ask(SHARE_CLOSE); memcpy(e, &ignored, 4); }
     int d = key == 66 ? -1 : key == 67 ? 1 : 0;
-    if (key == 65 && !repeat) visible = !visible;
+    if (key == 65 && !repeat) { if (!(mod & 3)) visible = !visible; else { frames_row = !frames_row || !visible; visible = true; } }
+    if ((key == 54 || key == 55) && !(mod & 0xf00)) { ask(FRAMES, (key == 54 ? -1 : 1) * (mod & 0xc0 ? 60 : mod & 3 ? 5 : 1)); memcpy(e, &ignored, 4); }      // the keys right of M: , and .
     if (key == 44 && !repeat && waiting && !state) { ask(RESUME); memcpy(e, &ignored, 4); }
     if (d && (mod & 0xc0)) { if (!repeat) ask(mod & 3 ? TO_MARK : TO_CHECKPOINT, d); }
     else if (d) ask(FORWARD, d * (mod & 3 ? 3600 : 600));
@@ -239,12 +257,12 @@ static int on_event(void *, uint8_t *e) {
   else if (type == 0x400) move(28, 20);
   else if (type == 0x401 && e[sdl3 ? 24 : 16] == 1) {
     move(28, 20); const Button *b = nullptr; if (shown()) for (int i = 0; i < button_count; i++) if (over(buttons[i])) b = &buttons[i];
-    if (b || (shown() && sharing.open && over(share_box))) {
+    if (b || (shown() && (sharing.open || prepare_all.on) && over(share_box))) {
       if (b) ask(b->what, b->value);
       if (b && b->what == SHARE_MORE) held = {b->value, now(), 0};
       pressed = true; memcpy(e, &ignored, 4);
     } else if (over_bar()) { ask(CLICK, (int64_t)mouse.x); pressed = true; memcpy(e, &ignored, 4); }
-    else if (over_disk()) { ask(OPEN_FOLDER); pressed = true; memcpy(e, &ignored, 4); }
+    else if (over_disk()) { pressed = true; memcpy(e, &ignored, 4); }
     else if (over_hint()) { ask(RESUME); pressed = true; memcpy(e, &ignored, 4); }
   } else if (type == 0x402 && e[sdl3 ? 24 : 16] == 1 && pressed) { pressed = false; held.value = 0; memcpy(e, &ignored, 4); }
   return 1;
@@ -255,6 +273,97 @@ static auto mark_at(float x) {
   auto best = replay->marks.end(); double closest = std::max(5, bar.h / 2);
   for (auto m = replay->marks.begin(); m != replay->marks.end(); ++m) if (double d = std::abs(bar.x + (double)bar.w * m->first / shown_end - x); d <= closest) closest = d, best = m;
   return best;
+}
+
+// ---- pictures of the checkpoints ----
+// The game makes and shows them as it does for its own saves (<tick>.jpg, 1920 x 1080, what the player saw). One for each checkpoint, without the panels.
+struct Picture { void *image[3]; void *sprite; uint64_t tick; int w, h; double used; };      // image: a GuiImage (vtable, sprite, owner of it?)
+static std::vector<Picture> pictures; static std::vector<std::pair<int, void *>> old_sprites;      // old: deleted some frames later, as the last ones may still be drawn
+static bool with_pictures; struct Broken { int tries; double again; }; static std::map<uint64_t, Broken> broken; static const uint64_t NO_PICTURE = -1; static uint64_t wanted_picture = NO_PICTURE;      // wanted: drawing asks for it, process() loads it
+static const size_t SPRITE = 1024;                          // more than a Sprite needs in any version
+static bool take_picture(uint8_t *scenario, bool start = false) {      // start: the picture of the start, where no checkpoint is needed
+  uint64_t t = start ? 0 : tick(scenario); std::error_code ec; void *p = field<void *>(game_of(scenario), L->game_player); if (!with_pictures || !p || bad_state) return false;
+  if (replay->good_picture(t)) { replay->pictures.insert(t); return true; }
+  double t0 = now(); std::filesystem::create_directories(replay->store, ec);
+  if (caught([&] { L->as<void (*)(void *, const GamePath &, void *)>(L->save_picture)(L->picture_of_game ? game_of(scenario) : scenario, GamePath(replay->picture(t)), p); })) { LOG("cannot make pictures"); return with_pictures = false; }
+  replay->pictures.insert(t); broken.erase(t); static double sum; static int n; sum += now() - t0; if (++n % 10 == 1) LOG("picture at tick %llu, %.3f s (average %.3f s)", (ull)t, now() - t0, sum / n);
+  return true;
+}
+static bool readable(const void *from, void *to, size_t n) {   // copies memory that may not exist
+#ifdef _WIN32
+  SIZE_T got = 0; return ReadProcessMemory(GetCurrentProcess(), from, to, n, &got) && got == n;
+#else
+  iovec a{to, n}, b{(void *)from, n}; return process_vm_readv(getpid(), &a, 1, &b, 1, 0) == (ssize_t)n;
+#endif
+}
+static bool is_cutscene(const uint8_t *vtable) {
+#ifdef _WIN32
+  if (L->vt_cutscene2 && vtable == L->vt_cutscene2.p + VT) return true;
+#endif
+  return L->vt_cutscene && vtable == L->vt_cutscene.p + VT;
+}
+// The picture of the start. In the intro the camera moves to the crashed ship in the first 7.5 s, so it is taken then, or when the player skips the intro (and stands next to the ship).
+// Without an intro, as with many mods: at once. The Player has a pointer to its controller; where, is found by looking at everything in it.
+static void start_picture(uint8_t *scenario) {
+  uint64_t t = tick(scenario); static size_t at; static uint8_t *of; if (t > 660 || !with_pictures || !max_bytes || !enough_space || settling || bad_state || replay->pictures.count(0)) return;
+  auto *p = field<uint8_t *>(game_of(scenario), L->game_player); if (!p) return;
+  if (of != p || t < 2) {
+    of = p; at = 0; const uint8_t *in[0x300], *vtable;
+    for (size_t n = sizeof in; n >= 0x800 && !at; n -= 0x400) if (readable(p, in, n)) {
+      for (size_t i = 1; i < n / 8 && !at; i++) if ((uintptr_t)in[i] > 0x10000 && !((uintptr_t)in[i] & 7) && readable(in[i], &vtable, 8) && is_cutscene(vtable)) at = i * 8;
+      break; }
+    if (testing) LOG("the intro: %s", at ? "yes" : "no");
+  }
+  const uint8_t *vtable; if (t < 460 && at && readable(field<void *>(p, at), &vtable, 8) && is_cutscene(vtable)) return;
+  if (t < 60 || at) { take_picture(scenario, true); LOG("picture of the start at tick %llu", (ull)t); }
+}
+static void forget_pictures() { for (auto &p : pictures) old_sprites.push_back({5, p.sprite}); pictures.clear(); broken.clear(); wanted_picture = NO_PICTURE; }
+static void load_picture() {                                 // once a frame, not while drawing
+  for (auto &o : old_sprites) if (!--o.first) { L->as<void (*)(void *)>(L->sprite_dtor)(o.second); L->as<void (*)(void *, size_t)>(L->op_delete)(o.second, SPRITE); }
+  old_sprites.erase(std::remove_if(old_sprites.begin(), old_sprites.end(), [](auto &o) { return !o.first; }), old_sprites.end());
+  for (size_t i = pictures.size(); i--;) if (!replay->pictures.count(pictures[i].tick)) { old_sprites.push_back({5, pictures[i].sprite}); pictures.erase(pictures.begin() + i); }      // its checkpoint was wrong, or the file is gone
+  uint64_t t = std::exchange(wanted_picture, NO_PICTURE); if (t == NO_PICTURE || !with_pictures) return;
+  if (auto b = broken.find(t); b != broken.end() && (b->second.tries >= 4 || now() < b->second.again)) return;
+  auto failed = [&] { auto &b = broken[t]; b.tries++; b.again = now() + 1; };      // tried again: the game may still be writing it
+  int w, h; if (!replay->good_picture(t, &w, &h)) return failed();
+  void *sprite = L->as<void *(*)(size_t)>(L->op_new)(SPRITE); memset(sprite, 0, SPRITE);
+  struct { uint8_t type, levels; uint16_t zero; uint32_t format; uint64_t flags; } options{0, 1, 0, 0, 0};      // levels: 1, no smaller copies
+  // The game's PackagePath: where the file is (a mod, or the disk), and its path. The first part comes from one that the game makes; the path in it is so short that nothing needs to be freed.
+  static void *disk = [] { void *p[12] = {}; const Path x = "x"; GamePath g(x.native()); L->as<void (*)(void *, GamePath &)>(L->package_path)(p, g); return p[0]; }();
+  const Path file = replay->picture(t); const struct { void *where; GamePath path; } from{disk, GamePath(file.native())};      // native: on Windows a GamePath points to the text in it
+  if (caught([&] {
+#ifdef _WIN32
+    L->as<void (*)(void *)>(L->sprite)(sprite); L->as<void (*)(void *, const void *, const void *)>(L->sprite_load)(sprite, &from, &options);
+#else
+    L->as<void (*)(void *, const void *, const void *)>(L->sprite)(sprite, &from, &options);
+#endif
+  })) {
+    LOG("cannot show the picture of %llu", (ull)t); failed(); L->as<void (*)(void *, size_t)>(L->op_delete)(sprite, SPRITE); return;
+  }
+  if (pictures.size() >= 8) { auto o = std::min_element(pictures.begin(), pictures.end(), [](auto &a, auto &b) { return a.used < b.used; }); old_sprites.push_back({5, o->sprite}); pictures.erase(o); }
+  Picture p{{L->vt_image.p + VT, sprite, nullptr}, sprite, t, w, h, now()}; pictures.push_back(p); LOG("showing the picture of tick %llu", (ull)t);
+}
+static const Picture *picture_for(uint64_t t) {              // the closest one, if it is not far away
+  auto &all = replay->pictures; if (all.empty() || !with_pictures) return nullptr;
+  auto b = all.lower_bound(t); uint64_t best = b == all.end() ? *std::prev(b) : *b; if (b != all.begin()) if (uint64_t a = *std::prev(b); best < t || t - a < best - t) best = a;
+  if ((best > t ? best - t : t - best) > distance * 3 / 2) return nullptr;
+  for (auto &p : pictures) if (p.tick == best) { p.used = now(); return &p; }
+  wanted_picture = best; const Picture *last = nullptr; for (auto &p : pictures) if (!last || p.used > last->used) last = &p;
+  return last && now() - last->used < .2 && !broken.count(best) ? last : nullptr;      // the one before stays until then: no flicker
+}
+static void draw_picture(uint8_t *g, const Picture &p, int x, int y, int w, int h) {
+  // Each pixel stands for about 5 x 5 of the picture's, but the graphics card looks at 2 x 2 only. So: the average of four, with other ones each time.
+  int at[2] = {x, y}, size[2] = {w, h}, d = std::max(1, p.w / w / 2);
+  for (int i = 0; i < 4; i++) {
+    int part[4] = {i % 2 * d, i / 2 * d, p.w - d, p.h - d}; float opacity = 1.f / (i + 1);
+    L->as<void (*)(void *, const void *, const int *, const int *, const int *, const float *, bool)>(L->draw_image)(g, p.image, at, size, part, &opacity, false);
+  }
+}
+// The first part without checkpoints: its end, or 0.
+static uint64_t first_gap() {
+  uint64_t last = first_tick; if (!enough_space || !shown_end || shown_end < distance + 120) return 0;
+  for (uint64_t p : replay->points) { if (p > last + distance * 2) return p; last = p; }
+  return shown_end > last + distance * 2 ? shown_end - 60 : 0;
 }
 
 // ---- drawing ----
@@ -293,7 +402,7 @@ static void draw(uint8_t *g) {
   auto part = [&] { rect(X(from), bar.y, X(to) - X(from), bar.h, color(.42, .42, .42)); };
   for (uint64_t p : points) { if (p > to + distance * 3 / 2) { part(); from = p; } to = p + distance; }
   part();
-  uint64_t at = state ? target : shown_tick;
+  uint64_t at = state && !prepare_all.on ? target : shown_tick;
   rect(bar.x, bar.y + bar.h / 4, X(shown_tick) - bar.x, bar.h - bar.h / 4 * 2, orange);
   if (points.size() * S(4) < (size_t)bar.w) for (uint64_t p : points) rect(X(p), bar.y + bar.h - S(4), 1, S(4), grey);
   static const int steps[] = {5, 10, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 18000, 36000};
@@ -307,11 +416,15 @@ static void draw(uint8_t *g) {
   int ty = bar.y + (bar.h - line) / 2;
   centered(S(12) + side / 2, ty, clock_text(at), white);
   centered(W - S(12) - side / 2, ty, clock_text(shown_end), grey);
-  auto bubble = [&](int x, const std::string &s, int up = 0) {
-    int w = width(s) + S(16), h = line + S(8), top_was = top, top = top_was - up, l = std::max(S(12), std::min(x - w / 2, W - S(12) - w));
-    rect(l, top - h - S(2), w, h, color(.1, .1, .1, .92)); text(l + S(8), top - h + S(2), s, white); };
+  int row = frames_row ? line + S(10) : 0, raised = 0, left_raised = 0;       // the buttons for single ticks are directly above the timeline, in the middle; raised: what is at the right (the disk) or left is above them, in a narrow window
+  auto bw = [&](const char *s) { return width(s) + S(20); };
+  int half = width("tick 00,000,000   0:00:00 +00") / 2 + S(12), frames_half = half + std::max(bw("-1") + bw("-5") + bw("-60"), bw("+1") + bw("+5") + bw("+60")) + S(18);
+  auto bubble = [&](int x, const std::string &s, int up = 0, const Picture *p = nullptr) {      // with a picture above the text
+    int pw = p ? S(384) : 0, ph = p ? pw * p->h / p->w : 0, w = std::max(width(s) + S(16), p ? pw + S(8) : 0), h = line + S(8) + (p ? ph + S(4) : 0), y = top - up - h - S(2), l = std::max(S(12), std::min(x - w / 2, W - S(12) - w));
+    rect(l, y, w, h, color(.1, .1, .1, .92)); if (p) draw_picture(g, *p, l + (w - pw) / 2, y + S(4), pw, ph);
+    if (p) centered(l + w / 2, y + h - line - S(4), s, white); else text(l + S(8), y + S(4), s, white); };
   // How much disk space the checkpoints use, as the program never deletes any: at the start, with the mouse on the timeline, or when it is much
-  bool much = replay->bytes > replay->limit / 5 * 4 || replay->available < replay->keep_free * 2, near_it = over_disk() || sharing.open || (button_count && over(buttons[0])) || (mouse.x >= S(12) && mouse.x < W - S(12) && mouse.y >= top && mouse.y < top + panel_h);
+  bool much = replay->bytes > replay->limit / 5 * 4 || replay->available < replay->keep_free * 2, near_it = over_disk() || sharing.open || std::any_of(buttons, buttons + button_count, [](auto &b) { return (b.what == SHARE || b.what == PREPARE) && over(b); }) || (mouse.x >= S(12) && mouse.x < W - S(12) && mouse.y >= top && mouse.y < top + panel_h);
   if (!disk_until) disk_until = now() + 20;
   if (near_it) disk_until = std::max(disk_until, now() + 1.5);                // time to reach it with the mouse
   disk.w = 0; button_count = 0; share_box.w = 0;
@@ -322,15 +435,26 @@ static void draw(uint8_t *g) {
     if (testing) on_screen += "|" + s + " " + std::to_string(b.x + b.w / 2) + "," + std::to_string(b.y + b.h / 2);
     return x + b.w; };
   if (much || now() < disk_until) {
-    std::string s = "Checkpoints: this replay " + gb(replay->bytes) + ", all replays " + gb(replay->all) + (replay->available == replay->unknown ? "" : "; " + gb(replay->available) + " free on the disk") + " (open folder)";
-    int w = width(s) + S(16), h = line + S(8); disk = {W - S(12) - w, top - h - S(2), w, h};
-    rect(disk.x, disk.y, w, h, over_disk() ? color(.3, .3, .3, .95) : color(.1, .1, .1, .92)); text(disk.x + S(8), disk.y + S(4), s, much ? orange : grey);
-    if (testing) on_screen += "|disk " + std::to_string(disk.x + w / 2) + "," + std::to_string(disk.y + h / 2);
-    std::string t = "Share..."; if (!points.empty()) button(disk.x - S(24) - width(t), disk.y, t, SHARE);
+    std::string s = "Checkpoints: this replay " + gb(replay->bytes) + ", all replays " + gb(replay->all) + (replay->available == replay->unknown ? "" : "; " + gb(replay->available) + " free on the disk"), o = "Open folder", t = "Share...", p = "Prepare all...";
+    bool share = !points.empty() && !prepare_all.on, prepare = !prepare_all.on && max_bytes && first_gap();
+    int w = width(s) + S(20) + bw(o.c_str()), h = line + S(8), left = S(12) + (prepare ? bw(p.c_str()) + S(4) : 0) + (share ? bw(t.c_str()) : 0);
+    if (W - S(12) - w < W / 2 + frames_half + S(6)) raised = row;
+    if (left > W / 2 - frames_half - S(6)) left_raised = row;
+    disk = {W - S(12) - w, top - h - S(2) - raised, w, h};
+    rect(disk.x, disk.y, w, h, color(.1, .1, .1, .92)); text(disk.x + S(8), disk.y + S(4), s, much ? orange : grey);
+    button(disk.x + w - bw(o.c_str()), disk.y, o, OPEN_FOLDER);
+    int x = S(12), y = top - h - S(2) - left_raised; if (prepare) x = button(x, y, p, PREPARE) + S(4);
+    if (share) button(x, y, t, SHARE);
+  }
+  if (frames_row) {
+    uint64_t t = at; std::string n = std::to_string(t), s; for (size_t i = 0; i < n.size(); i++) { if (i && (n.size() - i) % 3 == 0) s += ','; s += n[i]; }
+    s = "tick " + s + "   " + clock_text(t) + " +" + std::to_string(t % 60); int y = top - line - S(10), l = W / 2 - half, r = W / 2 + half;
+    rect(W / 2 - frames_half, y - S(2), 2 * frames_half, line + S(12), color(.1, .1, .1, .92)); centered(W / 2, y + S(4), s, white);
+    for (int v : {1, 5, 60}) { std::string b = "-" + std::to_string(v), f = "+" + std::to_string(v); l -= bw(b.c_str()); button(l, y, b, FRAMES, -v); l -= S(6); r = button(r, y, f, FRAMES, v) + S(6); }
   }
   // A larger box in the middle: how far the seek is, or that it is ready
   auto box = [&](const std::string &s, double part) {
-    int w = std::max(width(s) + S(32), S(260)), h = line + S(24) + (part >= 0 ? S(14) : 0), x = (W - w) / 2, y = top - h - S(40);
+    int w = std::max(width(s) + S(32), S(260)), h = line + S(24) + (part >= 0 ? S(14) : 0), x = (W - w) / 2, y = top - h - S(40) - raised;
     rect(x, y, w, h, color(.1, .1, .1, .92)); centered(W / 2, y + S(10), s, white);
     if (part >= 0) { rect(x + S(16), y + line + S(16), w - S(32), S(8), color(.25, .25, .25)); rect(x + S(16), y + line + S(16), (int)((w - S(32)) * std::min(part, 1.)), S(8), orange); }
     hint = {x, y, w, h}; };
@@ -341,7 +465,7 @@ static void draw(uint8_t *g) {
     } else if (!finished) { a = "Saving checkpoint " + std::to_string(std::min(job->done + 1, job->count)) + " of " + std::to_string(job->count); part = (double)job->done / job->count; }
     else if (!job->error.empty()) a = "Could not save it: " + job->error;
     else { a = "Saved, " + gb(job->size) + ". It is in your saves, and works like any other save:"; b = shown_name(job->file); }
-    int bh = line + S(8), w = std::min(std::max({width(a), width(b), S(300)}) + S(32), W - S(24)), h = S(10) + line + S(10) + (job ? 0 : bh + S(8)) + (part >= 0 ? S(18) : 0) + (b.empty() ? 0 : line + S(10)) + bh + S(12), x = (W - w) / 2, y = top - h - S(40);
+    int bh = line + S(8), w = std::min(std::max({width(a), width(b), S(300)}) + S(32), W - S(24)), h = S(10) + line + S(10) + (job ? 0 : bh + S(8)) + (part >= 0 ? S(18) : 0) + (b.empty() ? 0 : line + S(10)) + bh + S(12), x = (W - w) / 2, y = top - h - S(40) - raised;
     share_box = {x, y, w, h}; rect(x, y, w, h, color(.1, .1, .1, .95)); y += S(10); centered(W / 2, y, a, white); y += line + S(10);
     if (!job) {
       std::string n = std::to_string(sharing.chosen.size()) + (sharing.chosen.size() == 1 ? " checkpoint" : " checkpoints"); int half = width("0000 checkpoints") / 2 + S(12);
@@ -354,8 +478,20 @@ static void draw(uint8_t *g) {
     if (!yes.empty()) l = button(l, y, yes, job ? SHARE_FOLDER : SHARE_SAVE) + S(12);
     button(l, y, no, SHARE_CLOSE); };
   if (sharing.open && !sharing.job) for (uint64_t p : sharing.chosen) rect(X(p) - S(1), bar.y, S(2), bar.h, color(.4, 1, .4));      // which ones
+  auto preparing = [&] {                                                     // what is done, and how fast it goes
+    auto &p = prepare_all.pace; std::string b, a = "Preparing the replay: " + clock_text(shown_tick) + " of " + clock_text(shown_end); double part = (double)shown_tick / shown_end;
+    if (p.size() > 1 && p.back().second > p[0].second) {
+      double speed = (p.back().second - p[0].second) / 60. / (p.back().first - p[0].first), left = (shown_end - shown_tick) / 60. / speed / 60; char c[100];
+      snprintf(c, sizeof c, "%.*fx speed; at this speed %.0f min left. Later parts of a run are slower", speed < 10 ? 1 : 0, speed, std::ceil(left)); b = c;
+    }
+    if (b.empty()) b = "You can leave it alone. It stops if you go somewhere else";
+    int bh = line + S(8), w = std::min(std::max({width(a), width(b), S(300)}) + S(32), W - S(24)), h = S(10) + line + S(10) + S(18) + line + S(10) + bh + S(12), x = (W - w) / 2, y = top - h - S(40) - raised;
+    share_box = {x, y, w, h}; rect(x, y, w, h, color(.1, .1, .1, .95)); y += S(10); centered(W / 2, y, a, white); y += line + S(10);
+    rect(x + S(16), y, w - S(32), S(8), color(.25, .25, .25)); rect(x + S(16), y, (int)((w - S(32)) * std::min(part, 1.)), S(8), orange); y += S(18); centered(W / 2, y, b, grey); y += line + S(10);
+    button(W / 2 - width("Stop") / 2 - S(10), y, "Stop", STOP); };
   if (sharing.open && !state && !naming) dialog();
   else if (state == STEPPING && now() - processed > 1) box("Factorio waits until you close its window (\"Continue\"), then it goes on to " + clock_text(target), -1);
+  else if (prepare_all.on) preparing();
   else if (naming && !state) box("Name of this moment: " + name + "_    (Enter; Escape: cancel)", -1);
   else if (state && loading) box("Going to " + clock_text(target) + ": loading", 0);
   else if (state == STEPPING && target > step_from && now() - started > .4) {
@@ -363,17 +499,19 @@ static void draw(uint8_t *g) {
     box("Going to " + clock_text(target) + ": " + std::to_string((int)(part * 100)) + " %", part);
   } else if (waiting && !state) box("Ready: click here or press Space to play", -1);
   if (over_bar()) {
-    if (auto m = mark_at(mouse.x); m != replay->marks.end()) bubble(X(m->first), clock_text(m->first) + (m->second.empty() ? "" : "  " + m->second));
-    else { rect(std::max(bar.x, std::min((int)mouse.x, bar.x + bar.w)), bar.y - S(3), 1, bar.h + S(6), white); bubble(mouse.x, clock_text(tick_at(mouse.x))); }
+    if (auto m = mark_at(mouse.x); m != replay->marks.end()) bubble(X(m->first), clock_text(m->first) + (m->second.empty() ? "" : "  " + m->second), row, picture_for(m->first));
+    else { rect(std::max(bar.x, std::min((int)mouse.x, bar.x + bar.w)), bar.y - S(3), 1, bar.h + S(6), white); bubble(mouse.x, clock_text(tick_at(mouse.x)), row, picture_for(tick_at(mouse.x))); }
   } else if (!notice.empty()) {
     if (!notice_until) notice_until = now() + 20;
-    int free = button_count && buttons[0].what == SHARE ? buttons[0].x : disk.w ? disk.x : W;       // above what is at the right, if it is long
-    if (now() < notice_until) bubble(0, notice, S(12) + width(notice) + S(24) > free ? line + S(10) : 0); else notice.clear();
+    int up = 0, step = line + S(10), end = S(12) + width(notice) + S(24);      // above the buttons at the left, and what is at the right if it is long
+    auto free = [&](int up) { int x = disk.w && raised == up ? disk.x : W; for (int i = 0; i < button_count; i++) if (auto &b = buttons[i]; ((b.what == SHARE || b.what == PREPARE) && left_raised == up) || (b.what == FRAMES && !up)) x = std::min(x, b.x - S(10)); return x; };
+    while (up < 2 * step && end > free(up)) up += step;
+    if (now() < notice_until) bubble(0, notice, up); else notice.clear();
   }
   if (testing && on_screen != told) { told = on_screen; LOG("on the screen: %s", told.c_str()); }      // where a test can click
 }
 static void prepare(uint8_t *renderer) {
-  orig_prepare(renderer);
+  orig_prepare(renderer); if (now() - processed > 3) mute(true);
   uint8_t *g = field<uint8_t *>(*(void **)L->gui.p, L->gui_graphics);
   if (field<uint8_t *>(g, L->graphics_queue) != renderer + L->r_queue) return;  // drawing something else, such as a screenshot
   if (frames_without < 1000) frames_without++;
@@ -468,18 +606,18 @@ static void look_at_found() {
   if (!found_text.empty() && notice.empty()) { tell(found_text); found_text.clear(); }       // one message after the other
 }
 // The user opens a replay.
-static void drop_copy(); static void look_at_copy(bool);
+static void forget_near(); static void drop_copy(); static void look_at_copy(bool);
 static uint64_t loaded_from;                     // the checkpoint with which the running game began
 static uint8_t *load(const GamePath &path, const GamePath &temp) {
   static bool first = true;
   if (first) {                                   // before the free camera does it, to see clicks first
-    first = false; hook_logic();
+    first = false; hook_logic(); atexit([] { try { forget_near(); } catch (...) {} });      // (registered now, it runs before `replay` is destroyed)
 #ifndef _WIN32
     L->as<bool (*)(int (*)(void *, uint8_t *), void *)>(L->add_watch)(on_event, nullptr);
 #endif
   }
   if (finding) { finding->cancel = true; finding.reset(); }
-  found_text.clear(); look_at_copy(false); drop_copy(); sharing.open = false; naming = false; take_asked(); state = NONE; shown_end = before = 0; noted = at_end = waiting = loading = bad_state = no_space = false; failures = 0; last_made = named = loaded_from = 0; player = connected = 0; refused.clear(); take_asked(); disk_until = 0; replay.reset();
+  found_text.clear(); look_at_copy(false); drop_copy(); forget_near(); forget_pictures(); prepare_all.on = false; stepping_back = 0; sharing.open = false; naming = false; take_asked(); state = NONE; shown_end = 0; before = JUST_OPENED; noted = at_end = waiting = loading = bad_state = no_space = false; failures = 0; last_made = named = loaded_from = 0; player = connected = 0; refused.clear(); take_asked(); disk_until = 0; replay.reset();
 #ifndef _WIN32
   if (const char *s = getenv("SEEK_DIR")) folder = s;
 #endif
@@ -519,7 +657,13 @@ static void plan() {
   if (d > distance) { distance = d; tell((limit ? "To stay below " + size + " (SEEK_MAX_GB): a checkpoint only every " : "Little disk space: a checkpoint only every ") + clock_text(d)); }
   planned = true;
 }
+static bool for_now;                             // the checkpoint that is being saved is the temporary one
+static void forget_near() { std::error_code ec; if (replay && replay->near_tick) { replay->near_tick = 0; std::filesystem::remove(replay->near_file, ec); } }
 static bool keep_file(const Path &tmp, uint64_t t, std::error_code &ec) {
+  if (for_now) {
+    forget_near(); replay->near_file = temporary("near"); std::filesystem::rename(tmp, replay->near_file, ec); if (!ec) replay->near_tick = t;
+    return !ec;
+  }
   for (int i = 0; std::filesystem::rename(tmp, replay->file(t), ec), ec && i < 5; i++) std::this_thread::sleep_for(std::chrono::milliseconds(50));    // a virus scanner?
   if (ec) return false;
   replay->add(t); last_made = t; return true;
@@ -527,7 +671,7 @@ static bool keep_file(const Path &tmp, uint64_t t, std::error_code &ec) {
 // Linux: a copy of the game (fork) saves while the game goes on, as the game itself does with its setting non-blocking-saving. If a copy
 // crashes or hangs, the next one is saved in the normal way; after the second time all of them. SEEK_FORK=0: always in the normal way. Not on Windows: only 2.1 can
 // do it there, "extremely experimental" and off by default.
-static struct { int pid, from; uint64_t tick; double started, blocked; Path tmp; } copy;      // pid: 0 if there is none
+static struct { int pid, from; uint64_t tick; double started, blocked; Path tmp; bool for_now; } copy;      // pid: 0 if there is none
 #ifdef _WIN32
 static void drop_copy() {}
 static void look_at_copy(bool) {}
@@ -544,7 +688,8 @@ static void look_at_copy(bool wait) {                         // is it ready?
   do n = poll(&p, 1, wait ? (int)(std::max(0., copy.started + most - now()) * 1000) : 0); while (n < 0 && errno == EINTR);
   if (!n && !wait && now() - copy.started < most) return;     // (with `wait` there is none afterwards)
   bool ok = n > 0 && read(copy.from, &c, 1) == 1 && c == 'k'; end_copy(); std::error_code ec;
-  if (ok && keep_file(copy.tmp, copy.tick, ec)) { failures = copy_failures = 0; LOG("checkpoint at tick %llu, %.3f s, in the background %.2f s", (ull)copy.tick, copy.blocked, now() - copy.started); return; }
+  for_now = copy.for_now; bool kept = ok && keep_file(copy.tmp, copy.tick, ec); for_now = false;
+  if (kept) { failures = copy_failures = 0; LOG("checkpoint at tick %llu, %.3f s, in the background %.2f s", (ull)copy.tick, copy.blocked, now() - copy.started); return; }
   remove_copy_files(); copy_failures++; skip_copy = true; last_save = std::min(last_save, copy.tick > distance ? copy.tick - distance : 0);             // soon again
   LOG("checkpoint at tick %llu: not saved in the background, so the next one in the normal way", (ull)copy.tick);
 }
@@ -568,20 +713,25 @@ static bool save_in_copy(uint8_t *scenario, const Path &tmp) {
     bool bad = caught([&] { L->as<void (*)(void *, const GamePath &, bool, void *)>(L->save_as)(scenario, GamePath(tmp), false, nullptr); });
     _exit(bad || write(p[1], "k", 1) != 1);
   }
-  close(p[1]); copy = {pid, p[0], tick(scenario), t0, now() - t0, tmp}; return true;
+  close(p[1]); copy = {pid, p[0], tick(scenario), t0, now() - t0, tmp, for_now}; return true;
 }
 #endif
 // Saves the game as it is now. Returns what went wrong, or nothing, also if the copy is still at it.
 static std::string save(uint8_t *scenario) {
   look_at_copy(true); uint64_t t = tick(scenario); double t0 = now(); Path tmp = temporary("saving"); std::error_code ec; std::string why = "the game cannot save";
   std::filesystem::create_directories(replay->store, ec);    // (the user may have deleted it)
-  if (save_in_copy(scenario, tmp)) return "";
+  if (!for_now && save_in_copy(scenario, tmp)) { take_picture(scenario); return ""; }
   if (!caught([&] { L->as<void (*)(void *, const GamePath &, bool, void *)>(L->save_as)(scenario, GamePath(tmp), false, nullptr); })) {
     if (keep_file(tmp, t, ec)) why.clear(); else why = ec.message();
   }
   if (!why.empty()) { LOG("checkpoint at tick %llu: %s", (ull)t, why.c_str()); std::filesystem::remove(tmp, ec); return why; }
-  failures = 0; LOG("checkpoint at tick %llu, %.2f s", (ull)t, now() - t0);
+  failures = 0; LOG("%scheckpoint at tick %llu, %.2f s", for_now ? "temporary " : "", (ull)t, now() - t0); if (!for_now) take_picture(scenario);
   return why;
+}
+static void save_near(uint8_t *scenario) {
+  uint64_t t = tick(scenario); if (t < 60 || bad_state || !max_bytes || !replay->usable(t)) return;
+  replay->count(); if (replay->available < replay->keep_free + checkpoint_size()) return;
+  look_at_copy(true); for_now = true; save(scenario); for_now = false; look_at_copy(true);
 }
 // The checkpoint of a mark: also when there is another one nearby, but not without disk space.
 static std::string save_mark(uint8_t *scenario) {
@@ -623,6 +773,7 @@ struct KeepLibrary {
 enum Loaded { OK, BAD, FAILED };
 static Loaded load_checkpoint(void *app, uint8_t *&scenario, uint64_t to) {
   double t0 = now(); Path save = replay->path;
+  bool near_one = to && to == replay->near_tick;
   try {
     if (to) {
       std::error_code ec; std::filesystem::create_directories(replay->store, ec); save = temporary("start"); replay->start_at(to, save);
@@ -630,7 +781,7 @@ static Loaded load_checkpoint(void *app, uint8_t *&scenario, uint64_t to) {
       if (!ec && s.available < size * 2) throw std::runtime_error("too little disk space");
     } else replay->check();
   }
-  catch (const seek::BadCheckpoint &e) { LOG("checkpoint %llu: %s", (ull)to, e.what()); return BAD; }
+  catch (const seek::BadCheckpoint &e) { LOG("checkpoint %llu: %s", (ull)to, e.what()); if (near_one) { forget_near(); return load_checkpoint(app, scenario, start_for(target)); } return BAD; }
   catch (const std::exception &e) { std::error_code ec; if (to) std::filesystem::remove(save, ec); tell(std::string("Cannot go there: ") + e.what()); return scenario ? FAILED : BAD; }
   double t1 = now();
 #ifdef _WIN32
@@ -648,7 +799,7 @@ static Loaded load_checkpoint(void *app, uint8_t *&scenario, uint64_t to) {
   double t2 = now();
   if (caught([&] { KeepLibrary k(to); scenario = orig_load(GamePath(save), field<GamePath>(field<void *>(global(), L->g_paths), L->p_temp)); })) {      // ... and as InLoadGameDialog::process
     LOG("the game cannot load checkpoint %llu", (ull)to); scenario = nullptr; if (keep_camera) *keep_camera = 0;
-    std::error_code ec; if (to) { std::filesystem::remove(save, ec); refused.push_back(to); }
+    std::error_code ec; if (to) { std::filesystem::remove(save, ec); if (near_one) forget_near(); else refused.push_back(to); }
     return BAD;
   }
   for (uint64_t t : refused) replay->refuse(t);
@@ -662,7 +813,8 @@ static Loaded load_checkpoint(void *app, uint8_t *&scenario, uint64_t to) {
   L->as<void (*)(void *, void *)>(L->push_state)(app, s);
   if (to) { std::error_code ec; std::filesystem::remove(save, ec); }
   LOG("loaded tick %llu: %.2f s files, %.2f s closing, %.2f s loading", (ull)tick(scenario), t1 - t0, t2 - t1, now() - t2);
-  last_save = loaded_from = to; gui_seen = now();              // gui_seen: for clicks made during the loading
+  last_save = loaded_from = to; if (to && !near_one && !player && replay->points.count(to)) take_picture(scenario);      // (now the first player is shown)
+  gui_seen = now();              // gui_seen: for clicks made during the loading
   return OK;
 }
 
@@ -761,10 +913,23 @@ static void sharing_frame() {                                 // held down: fast
   j.reset();
 }
 
+// What the user had before a seek: paused or not, and the speed.
+static void note(uint8_t *scenario) {
+  if (!noted) { uint8_t *s = speed_of(scenario); was_paused = s[L->speed_paused] && !at_end && !waiting; at_end = waiting = false; was_speed = field<double>(s, L->speed_value); }
+  noted = true;
+}
+static void next_part() {                                    // of "prepare all"
+  auto &p = prepare_all;
+  if (uint64_t t = first_gap(); t && !bad_state && t != p.gap) { p.gap = t; p.pace.clear(); go(t - 60, true); return; }
+  p.on = false; replay->count(); double m = (now() - p.started) / 60; char c[200]; snprintf(c, sizeof c, m < 2 ? "Prepared: %zu checkpoints" : "Prepared: %zu checkpoints, in %.0f min", replay->points.size(), m);
+  if (!bad_state && enough_space) { if (!first_gap()) tell(c); else if (notice.empty()) tell("Some parts of the replay could not be prepared"); }      // (or it says why)
+  was_speed = p.was_speed; go(p.back, true); noted = was_paused = true;
+}
 static void arrived(uint8_t *scenario) {
-  waiting = !was_paused && now() - started > wait_after;
+  waiting = !was_paused && !play_clicked && now() - started > wait_after; play_clicked = false;
   set_speed(scenario, was_paused || waiting, was_speed); state = NONE; noted = loading = false; before = tick(scenario);
   LOG("arrived at %llu, wanted %llu, %.2f s", (ull)tick(scenario), (ull)target, now() - started);
+  stepping_back = 0; if (prepare_all.on) { waiting = false; look_at_copy(true); return next_part(); }
   // Its checkpoint is missing: deleted, or somebody else's marks.txt. The next time it goes there at once.
   if (replay->marks.count(before) && !replay->points.count(before) && !bad_state) save_mark(scenario);
 }
@@ -772,8 +937,11 @@ static void arrived(uint8_t *scenario) {
 // Every frame, between two ticks: InGame::process. Loading a checkpoint replaces the InGame object by a new one.
 static void process(void *self, void *app) {
   auto &scenario = field<uint8_t *>(global(), L->g_scenario);
-  if (!scenario || !replay || !is_replay(scenario)) { state = NONE; noted = waiting = false; shown_end = 0; return orig_process(self, app); }
-  shown_tick = tick(scenario); shown_end = end_tick(scenario);
+  if (!scenario || !replay || !is_replay(scenario)) { prepare_all.on = false; state = NONE; mute(); noted = waiting = false; shown_end = 0; return orig_process(self, app); }
+  shown_tick = tick(scenario); shown_end = end_tick(scenario); if (before == JUST_OPENED) first_tick = before = shown_tick;
+  if (auto &p = prepare_all; p.on && state == STEPPING && !speed_of(scenario)[L->speed_paused]) {      // "play" was clicked: that ends it too
+    p.on = false; tell("Stopped. \"Prepare all\" goes on from here later"); set_speed(scenario, true, 1); was_speed = p.was_speed; go(p.back, true); noted = play_clicked = true; was_paused = false;
+  }
   if (shown_end >> 33) { LOG("no timeline: the end of this replay is not a real time"); replay.reset(); shown_end = 0; return orig_process(self, app); }      // over 4 years
   static const char *request = getenv("SEEK_JUMP");          // for tests: a file with a tick
   if (request) { bool ok; uint64_t want = 0; { std::ifstream f(request); ok = (bool)(f >> want); } if (ok) { remove(request); go(want); } }
@@ -781,15 +949,31 @@ static void process(void *self, void *app) {
     if (what == LETTER) { if (named) letter(value); continue; }
     if (what == NAMED) { end_naming(scenario, value); continue; }
     if (named && what != MARK) end_naming(scenario);          // a click elsewhere: the name is what there is so far
+    if (prepare_all.on && what != MARK && what != UNMARK && what != RESUME && what != OPEN_FOLDER) {      // a click elsewhere ends it, and so does "Stop"
+      auto &p = prepare_all; if (what == PREPARE || what == SHARE_MORE) continue;
+      p.on = false; tell("Stopped. \"Prepare all\" goes on from here later"); was_speed = p.was_speed; was_paused = noted = true; go(p.back, true); if (what == STOP) continue;      // (F9 and others count from there)
+    }
+    if (what == PREPARE) {
+      if (named || !shown_end) continue;
+      if (bad_state) { tell("The replay has an error here: first go to a moment before it"); continue; }
+      auto &p = prepare_all; note(scenario); forget_near(); sharing.open = false; if (!planned && enough_space) plan(); replay->count();
+      p.on = true; p.back = position(); p.gap = 0; p.started = now(); p.was_speed = was_speed; LOG("preparing the whole replay"); next_part();
+      continue;
+    }
+    if (what == FRAMES) {                                     // always from an exact tick: it stands still first
+      note(scenario); was_paused = true; if (!state) set_speed(scenario, true, was_speed); stepping_back = value >= 0 ? 0 : value > -60 ? 120 : 300; go(position() + value, true); noted = true; continue;
+    }
+    stepping_back = 0;
     if (what == CLICK) { if (auto m = mark_at(value); m != replay->marks.end()) go(m->first, true); else go(tick_at(value)); }
     else if (what == FORWARD) go(position() + value);
     else if (what == TO_CHECKPOINT) to_next(replay->points, value); else if (what == TO_MARK) to_next(mark_ticks(), value);
     else if (what == MARK) { if (!state && !named) mark(scenario); else if (state) naming = false; } else if (what == UNMARK) unmark();
-    else if (what >= SHARE) sharing_asked(what, value);
-    else if (what == OPEN_FOLDER) open_folder(replay->store.parent_path());
+    else if (what >= SHARE && what <= SHARE_CLOSE) sharing_asked(what, value);
+    else if (what == OPEN_FOLDER) { open_folder(replay->store.parent_path()); tell("Opening the folder with the checkpoints..."); }
     else if (waiting && !state) set_speed(scenario, false, was_speed);
   }
-  look_at_copy(false); sharing_frame(); if (naming) want_text();
+  if (!state) start_picture(scenario);
+  mute(); look_at_copy(false); load_picture(); sharing_frame(); if (naming) want_text();
   if (uint8_t *s = speed_of(scenario); named && !s[L->speed_paused]) { pause_after = false; set_speed(scenario, true, field<double>(s, L->speed_value)); }      // "play" was clicked: after the name
   if (waiting && !state) waiting = speed_of(scenario)[L->speed_paused];             // (or the user clicked on "play")
   if (state) gui_seen = now();
@@ -802,8 +986,7 @@ static void process(void *self, void *app) {
   }
   bool replaced = false;
   if (state == DRAWN) {
-    if (!noted) { uint8_t *s = speed_of(scenario); was_paused = s[L->speed_paused] && !at_end && !waiting; at_end = waiting = false; was_speed = field<double>(s, L->speed_value); }
-    noted = true; started = now(); state = STEPPING;
+    note(scenario); started = now(); state = STEPPING;
     for (;;) {                                               // a checkpoint, or on from here?
       uint64_t c = refused.size() < 2 ? start_for(target) : 0;
       if (scenario && from_here(target)) break;
@@ -811,35 +994,41 @@ static void process(void *self, void *app) {
       Loaded r = load_checkpoint(app, scenario, c);
       if (r == OK) { replaced = true; break; }
       if (scenario && (r == FAILED || !c)) { target = shown_tick; break; }
-      if (!c) { state = NONE; noted = false; return; }       // now in the main menu
+      if (!c) { state = NONE; noted = prepare_all.on = false; mute(); return; }       // now in the main menu
       replay->ignore(c);
     }
     loading = false; step_from = tick(scenario);
     set_speed(scenario, true, 1);                            // the game must not make ticks of its own
   }
   if (state == STEPPING) {
-    double t0 = now(); bool more = true;
+    if (uint8_t *s = speed_of(scenario); !s[L->speed_paused]) { was_paused = false; play_clicked = true; set_speed(scenario, true, 1); }      // "play" was clicked meanwhile: it plays from there, not now
+    // At first a frame every 50 ms, as most seeks are short. In a long one more would only cost time: each can wait for the screen, and shows nothing new.
+    double t0 = now(), part = t0 - started > 2 ? .25 : .05; bool more = true;
     if (caught([&] {
-      for (bool post = false; tick(scenario) < target && now() - t0 < .05; post = true) {
+      for (bool post = false; tick(scenario) < target && now() - t0 < part; post = true) {
         if (!(more = step(scenario, post))) break;
-        checkpoint(scenario);
+        start_picture(scenario); checkpoint(scenario);
+        if (prepare_all.on && !enough_space) { more = false; break; }      // no more checkpoints: the rest would be for nothing
+        if (stepping_back && tick(scenario) + stepping_back == target && start_for(target) + stepping_back * 4 < target) save_near(scenario);
       }
     })) {                                                    // desynchronised, or an error in a mod
       more = false; was_paused = bad_state = true;
       if (copy.pid && tick(scenario) >= copy.tick && tick(scenario) <= copy.tick + 60) drop_copy();
-      if (loaded_from && tick(scenario) <= loaded_from + 60) { replay->refuse(loaded_from); loaded_from = 0; }      // not the state that it should have been
+      if (loaded_from && tick(scenario) <= loaded_from + 60) { if (loaded_from == replay->near_tick) forget_near(); else replay->refuse(loaded_from); loaded_from = 0; }      // not the state that it should have been
       if (last_made && tick(scenario) >= last_made && tick(scenario) <= last_made + 60) { replay->refuse(last_made); last_made = 0; }      // the checksum that failed is about the tick before
       tell("The replay has an error here, so it does not go on exactly as it was played");
     }
     shown_tick = tick(scenario);
+    if (auto &p = prepare_all.pace; prepare_all.on && (p.empty() || now() - p.back().first > 1)) { p.push_back({now(), shown_tick}); if (p.size() > 15) p.erase(p.begin()); }
     if (shown_tick >= target || !more) arrived(scenario);
   } else if (!state) {
     checkpoint(scenario);
     // The game goes to the main menu at the end. Pause on the last tick, so that one can still go back; "play" then ends it.
     static bool stopped;
     uint64_t t = shown_tick, margin = 3 + (t > before ? (t - before) * 2 : 0); before = t;   // a frame can be many ticks
+    if (double v = field<double>(speed_of(scenario), L->speed_value); v > 1) margin = std::max(margin, 3 + (uint64_t)(5 * std::min(v, 1000.)));      // at most so many
     if (t + margin < shown_end) stopped = false;
-    else if (!stopped && t + 1 < shown_end) {
+    else if (!stopped && t + 1 < shown_end && !speed_of(scenario)[L->speed_paused]) {      // (paused: the user looks at single ticks)
       stopped = at_end = noted = true; target = shown_end - 1; was_paused = true; was_speed = field<double>(speed_of(scenario), L->speed_value); state = DRAWN;
       LOG("end of the replay");
     }
@@ -854,10 +1043,15 @@ static void settings() {
   auto number = [](const char *name, double standard) { const char *s = getenv(name); return s && atof(s) > 0 ? atof(s) : standard; };
   every = 60 * (uint64_t)std::max(1., number("SEEK_EVERY", 60)); 
   auto size = [](const char *name, double standard) { const char *s = getenv(name); return (uint64_t)((s && *s ? std::max(0., atof(s)) : standard) * 1e9); };
+  const char *p = getenv("SEEK_PICTURES"); with_pictures = L->save_picture && L->sprite && L->sprite_dtor && L->package_path && L->draw_image && L->vt_image &&
+#ifdef _WIN32
+    L->sprite_load &&
+#endif
+    !(p && !strcmp(p, "0"));
   max_bytes = size("SEEK_MAX_GB", 20); free_bytes = size("SEEK_FREE_GB", 5);          // 0: no new checkpoints; use the whole disk
 }
 static void ready() {
-  LOG("ready: click the timeline, or F9 / F10 (10 s; Shift 1 min, Ctrl a checkpoint, Ctrl+Shift a mark); F7 marks a moment; F8 hides it; a checkpoint every %llu s, at most %.1f GB for a replay, %.1f GB of the disk stay free", (ull)every / 60, max_bytes / 1e9, free_bytes / 1e9);
+  LOG("ready: click the timeline, or F9 / F10 (10 s; Shift 1 min, Ctrl a checkpoint, Ctrl+Shift a mark); F7 marks a moment; F8 hides it; , and . one tick (Shift 5, Ctrl 60; Shift+F8 buttons); a checkpoint every %llu s, at most %.1f GB for a replay, %.1f GB of the disk stay free", (ull)every / 60, max_bytes / 1e9, free_bytes / 1e9);
 }
 #ifdef _WIN32
 // The free camera calls these: after it has started, and for every event before it looks at it itself.

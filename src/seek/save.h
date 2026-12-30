@@ -288,9 +288,9 @@ class Replay {
     std::error_code ec; fs::directory_iterator i(folder, ec), end;
     for (; !ec && i != end; i.increment(ec)) try { f(*i); } catch (const std::exception &) {}
   }
-  static int64_t point(const fs::path &p) {                      // the tick of a checkpoint, or -1 if it is another file
+  static int64_t point(const fs::path &p, const char *type = ".zip") {      // the tick of a checkpoint (or of its picture), or -1 if it is another file
     std::string n = p.stem().u8string();
-    return p.extension() == ".zip" && !n.empty() && n.size() < 16 && n.find_first_not_of("0123456789") == std::string::npos ? std::stoll(n) : -1;
+    return p.extension() == type && !n.empty() && n.size() < 16 && n.find_first_not_of("0123456789") == std::string::npos ? std::stoll(n) : -1;
   }
   // The checksum record of a tick: type (1 or 3 bytes), tick (u64), player (1 or 3 bytes), checksum (u32), tick - 1 (u64).
   bool checksum(uint64_t tick, size_t &from, size_t &to) const {
@@ -303,6 +303,8 @@ class Replay {
   }
 public:
   fs::path path, store; std::set<uint64_t> points, bad; uint64_t bytes = 0, all = 0;   // on the disk: for this replay, for all replays
+  std::set<uint64_t> pictures;                                   // <tick>.jpg: what the player saw at a checkpoint
+  uint64_t near_tick = 0; fs::path near_file;                    // a temporary checkpoint, for going back in small steps; 0: none
   std::map<uint64_t, std::string> marks;                         // moments that the user marked, with a checkpoint exactly there: tick, name
   static constexpr uint64_t unknown = 1ull << 60;
   uint64_t save_size = 0;                                        // of the replay, without checkpoints in it
@@ -328,18 +330,18 @@ public:
   // A temporary file (saving-123.zip, start-123.zip). A game that crashed leaves them behind.
   static bool unfinished(const fs::path &p) {
     std::string s; auto name = p.filename().native(); for (auto c : name) s += c > 0 && c < 127 ? (char)c : '?';
-    size_t k = s.rfind("saving-", 0) == 0 ? 7 : s.rfind("start-", 0) == 0 || s.rfind("share-", 0) == 0 || s.rfind("found-", 0) == 0 ? 6 : 0, e = s.find_first_not_of("0123456789", k);
+    size_t k = s.rfind("saving-", 0) == 0 ? 7 : s.rfind("start-", 0) == 0 || s.rfind("share-", 0) == 0 || s.rfind("found-", 0) == 0 ? 6 : s.rfind("near-", 0) == 0 ? 5 : 0, e = s.find_first_not_of("0123456789", k);
     return k && e != k && e != std::string::npos && (s.substr(e) == ".zip" || s.substr(e) == ".zip.tmp" || s.substr(e) == ".tmp.zip");
   }
   // Another game may use the same folder, or the user deletes something there, so this is called often. Temporary files count too.
   void count() {
-    uint64_t sum = 0, own = 0; std::set<uint64_t> found;
+    uint64_t sum = 0, own = 0; std::set<uint64_t> found, seen;
     each(store.parent_path(), [&](auto &d) {
       uint64_t n = 0; std::error_code ec; if (number(d.path()).empty()) return;
       each(d.path(), [&](auto &f) { auto k = f.file_size(ec); if (!ec) n += k; });
       sum += n; if (d.path() != store) return;
-      own = n; each(store, [&](auto &f) { if (int64_t t = point(f.path()); t > 0 && !bad.count(t)) found.insert(t); }); });
-    points.swap(found); read_marks();
+      own = n; each(store, [&](auto &f) { if (int64_t t = point(f.path()); t > 0 && !bad.count(t)) found.insert(t); else if ((t = point(f.path(), ".jpg")) >= 0) seen.insert(t); }); });
+    points.swap(found); pictures.swap(seen); read_marks();
     all = sum; bytes = own;
     std::error_code ec; auto s = fs::space(store, ec); if (ec) s = fs::space(store.parent_path().parent_path(), ec);
     available = ec ? unknown : s.available;
@@ -385,11 +387,34 @@ public:
   // Space for the checkpoints of this replay, those there are included.
   uint64_t room() const { return std::min(limit, bytes + available > keep_free ? bytes + available - keep_free : 0); }
   fs::path file(uint64_t tick) const { return store / (std::to_string(tick) + ".zip"); }
+  fs::path picture(uint64_t tick) const { return store / (std::to_string(tick) + ".jpg"); }
+  // The game shows these files, and they may come from anybody: only a JPEG of a normal size.
+  static constexpr size_t PICTURE = 4000000;
+  static bool good_picture(const Bytes &b, int *width = nullptr, int *height = nullptr) {
+    if (b.size() < 100 || b.size() > PICTURE || b[0] != 0xff || b[1] != 0xd8 || b[b.size() - 2] != 0xff || b.back() != 0xd9) return false;      // (without its end it is not complete)
+    for (size_t p = 2; p + 9 < b.size() && b[p] == 0xff;) {
+      uint8_t t = b[p + 1]; if (t < 0xc0 || (t > 0xc2 && t < 0xdb && t != 0xc4) || t == 0xff) return false;      // strict, so that the game cannot find another size than this does: no filling, no other kinds, no image data yet
+      size_t n = b[p + 2] << 8 | b[p + 3]; if (n < 2) return false;
+      if (t >= 0xc0 && t <= 0xc2) { int h = b[p + 5] << 8 | b[p + 6], w = b[p + 7] << 8 | b[p + 8]; if (width) *width = w, *height = h; return w >= 16 && h >= 16 && w <= 4096 && h <= 4096; }
+      p += n + 2;
+    }
+    return false;
+  }
+  bool good_picture(uint64_t tick, int *w = nullptr, int *h = nullptr) const { std::ifstream f(picture(tick), std::ios::binary); Bytes b(PICTURE + 1); f.read((char *)b.data(), b.size()); b.resize(f.gcount()); return good_picture(b, w, h); }
+  // One that is in a save, such as the preview of an autosave. No picture is no problem.
+  void take_picture(Save &s, const std::string &name, uint64_t tick) {
+    std::error_code ec; auto *x = s.find(name); if (!x || x->size > PICTURE || room() < bytes + x->size || good_picture(tick)) return;
+    try {
+      Bytes b = s.read(name, PICTURE); if (!good_picture(b)) return;
+      fs::path tmp = store / ("found-" + std::to_string(tick) + ".zip.tmp"); { std::ofstream f(tmp, std::ios::binary); f.write((const char *)b.data(), b.size()); f.close(); if (!f) { fs::remove(tmp, ec); return; } }
+      fs::rename(tmp, picture(tick), ec); if (ec) fs::remove(tmp, ec); else { bytes += b.size(); available -= std::min<uint64_t>(available, b.size()); }
+    } catch (const std::exception &) {}
+  }
   void add(uint64_t tick) { bad.erase(tick); count(); }
   // Not usable. The file stays, until a new checkpoint for the same tick replaces it: this program never deletes any.
   void ignore(uint64_t tick) { points.erase(tick); bad.insert(tick); }
   // ... and it should not be tried again next time.
-  void refuse(uint64_t tick) { ignore(tick); std::error_code ec; fs::path to = file(tick); to.replace_extension(".bad"); fs::rename(file(tick), to, ec); }
+  void refuse(uint64_t tick) { ignore(tick); std::error_code ec; fs::path to = file(tick); to.replace_extension(".bad"); fs::rename(file(tick), to, ec); fs::remove(picture(tick), ec); pictures.erase(tick); }
   // Is the replay still there and the same? Before the running game is closed.
   void check() const { Save s(path); auto *x = s.find("replay.dat"); if (!x || id(*x) != own_id) throw Error("the replay file has changed"); s.read("level-init.dat", GB); }
   // How far apart new checkpoints must be to have enough space until the end; `size`: of one. 0: there is no space.
@@ -424,7 +449,7 @@ public:
   void start_at(uint64_t tick, const fs::path &out) const {
     std::vector<std::pair<std::string, std::vector<Bytes>>> x;
     try {
-      Save c(file(tick));
+      Save c(tick == near_tick ? near_file : file(tick));
       x.push_back({"level-init.dat", c.level()}); x.push_back({"script-init.dat", {c.read("script.dat")}}); x.push_back({"replay.dat", {inputs_from(tick)}});
     } catch (const Error &e) { throw BadCheckpoint(e.what()); }
     check();
@@ -458,15 +483,15 @@ public:
       if (room() < bytes + n) { left_out++; continue; }
       { Zip z(tmp); for (auto *f : x) { Bytes b = s.packed(*f); z.add("c/" + f->name, f->method, f->crc, f->packed, f->size, {&b}); } z.finish(); }
       if (Save c(tmp); tick_of(c) != i->first) continue;          // (overwritten meanwhile)
-      fs::rename(tmp, file(i->first)); bytes += n; available -= std::min(available, n); done++;
+      fs::rename(tmp, file(i->first)); take_picture(s, "preview.jpg", i->first); bytes += n; available -= std::min(available, n); done++;
     } catch (const std::exception &) {}
     std::error_code ec; fs::remove(tmp, ec); return done;
   }
 
   // ---- a replay with checkpoints in it, for others ----
   // The save, with two more files that the game ignores: replay-checkpoints/checkpoints.zst (one after the other, so that zstd finds what they
-  // have in common: tick, size of the map, size of script.dat (u64), the map, script.dat, crc32 of all this) and replay-checkpoints/marks.txt.
-  static constexpr const char *PACK = "replay-checkpoints/checkpoints.zst", *PACK_MARKS = "replay-checkpoints/marks.txt";
+  // have in common: tick, size of the map, size of script.dat (u64), the map, script.dat, crc32 of all this) and replay-checkpoints/marks.txt. Since v1.3 also <tick>.jpg, which older versions ignore.
+  static constexpr const char *PACK = "replay-checkpoints/checkpoints.zst", *PACK_MARKS = "replay-checkpoints/marks.txt", *PICTURES = "replay-checkpoints/";
   static constexpr int WINDOW = 27;                              // 128 MB of memory for unpacking: more than one checkpoint
   // Which n to include: those of the marks, then always one where most time would be needed for simulating. The square of the size stands for the time of a tick (measured: 2 to 3), and leaves some for the early part.
   std::vector<uint64_t> choose(size_t n) const {
@@ -519,6 +544,7 @@ public:
     }
     add({}, ZSTD_e_end); check();
     std::string m = marks_text(); std::vector<std::pair<std::string, std::vector<Bytes>>> x; x.push_back({PACK, std::move(packed)}); x.push_back({PACK_MARKS, {Bytes(m.begin(), m.end())}});
+    for (auto t : ticks) if (good_picture(t)) { std::ifstream f(picture(t), std::ios::binary); x.push_back({PICTURES + std::to_string(t) + ".jpg", {Bytes(std::istreambuf_iterator<char>(f), {})}}); }
     Save(path).write_as(out, x);
   }
   // Unpacks the checkpoints of a shared replay, once: the user may delete them again. Returns how many; `left_out`: too little space for them.
@@ -554,6 +580,7 @@ public:
       fs::path tmp = store / ("saving-" + std::to_string(tick) + ".zip"); { Zip z(tmp); z.add_zstd("c/level.raw", map); z.add_zstd("c/script.dat", script); z.finish(); }
       uint64_t n = fs::file_size(tmp); bytes += n; available -= std::min(available, n); fs::rename(tmp, file(tick)); done++;
     }
+    count(); for (auto t : points) take_picture(s, PICTURES + std::to_string(t) + ".jpg", t);
     std::map<uint64_t, std::string> theirs; if (auto *m = s.find(PACK_MARKS); m && m->size < MARKS_SIZE) { Bytes t = s.read(PACK_MARKS); std::istringstream f(std::string(t.begin(), t.end())); parse_marks(f, theirs, SHARED); }
     read_marks(); size_t had = marks.size(); if (had + theirs.size() <= MARKS) marks.insert(theirs.begin(), theirs.end()); if (marks.size() != had) write_marks();
     if (!left_out) std::ofstream(store / n) << "The checkpoints in the save were unpacked. Without this file they are unpacked again.\n";
