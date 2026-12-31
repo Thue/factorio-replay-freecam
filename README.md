@@ -31,8 +31,8 @@ Factorio -> Properties -> Game Versions & Betas. Steam has only some of the old 
 **A replay from somebody else**: drop the file on `factorio-freecam.exe`, or run `./factorio-freecam replay.zip` (needs python3). This puts
 it in your saves and starts Factorio; then open it as above. If it needs another version of Factorio, the program tells you which one.
 
-**Try it with a world record**: [RSNG_WR_3_13_49_demo.zip](https://github.com/Thue/factorio-replay-freecam/releases/download/v1.1/RSNG_WR_3_13_49_demo.zip)
-(216 MB) is the RSNG+ world record of 3:13:49, with checkpoints, so you can jump around in it at once. Do not unpack it; open it as
+**Try it with a world record**: [RSNG_WR_3_13_49_demo.zip](https://github.com/Thue/factorio-replay-freecam/releases/download/v1.4/RSNG_WR_3_13_49_demo.zip)
+(227 MB) is the RSNG+ world record of 3:13:49, with checkpoints and their pictures, so you can jump around in it at once. Do not unpack it; open it as
 described in "A replay from somebody else" above. It needs Factorio **2.0.77** with Space Age.
 
 ## Timeline
