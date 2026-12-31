@@ -24,6 +24,10 @@ struct GamePath {                                // the game's paths are a std::
   explicit GamePath(const std::wstring &s) : p(s.c_str()), size(s.size()), room(std::max<size_t>(s.size(), 8)) {}   // (the game only reads it)
   Path get() const { return std::wstring(room > 7 ? p : in, size); }
 };
+struct GameString {                              // and its std::string
+  union { char in[16]; const char *p; }; size_t size, room;
+  explicit GameString(const std::string &s) : p(s.c_str()), size(s.size()), room(std::max<size_t>(s.size(), 16)) {}
+};
 typedef double Scaled;                           // GuiConstants::getScaled
 #else
 #include "layout.h"
@@ -45,6 +49,7 @@ static double now() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.t
 #define LOG(...) (fprintf(stderr, "[seek] " __VA_ARGS__), fputc('\n', stderr))
 enum { V_ENDED = 0x20 };
 struct GamePath : Path { explicit GamePath(const Path &p) : Path(p) {} const Path &get() const { return *this; } };
+typedef std::string GameString;
 typedef int Scaled;
 #endif
 typedef unsigned long long ull;
@@ -52,8 +57,11 @@ typedef unsigned long long ull;
 #ifdef _WIN32
 extern "C" int guarded(void (*f)(void *), void *);          // guard.c
 template <class F> static bool caught(F f) { return !guarded([](void *f) { (*(F *)f)(); }, &f); }
+extern "C" void and_then(void (*f)(void *), void *, void (*)(void));
+template <class F> static void finally(F f, void (*then)()) { and_then([](void *f) { (*(F *)f)(); }, &f, then); }
 #else
 template <class F> static bool caught(F f) { try { f(); return false; } catch (...) { return true; } }
+template <class F> static void finally(F f, void (*then)()) { struct End { void (*f)(); ~End() { f(); } } end{then}; f(); }
 #endif
 
 // ---- the game ----
@@ -102,6 +110,18 @@ static uint64_t end_tick(uint8_t *scenario) { void *i = input_of(scenario); retu
 static void (*orig_process)(void *, void *);
 static uint8_t *(*orig_load)(const GamePath &, const GamePath &);
 static void (*orig_prepare)(uint8_t *);
+// Scenario::loadFactory(MapInterface, Path const *file, Path const &, ScenarioExecutionContext, ... 8 more: pointers and numbers). MapInterface (0x78 bytes) is
+// passed as a pointer to it on Windows. On Linux it is itself on the stack, before the last three; a bit more is passed on in case it grows.
+#ifdef _WIN32
+#define LOAD_ANY(f) uint8_t *f(uint64_t m, const GamePath *file, const GamePath &p, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t g, uint64_t h, uint64_t i, uint64_t j)
+#define LOAD_ARGS m, file, p, a, b, c, d, e, g, h, i, j
+#else
+struct OnStack { uint64_t word[24]; };
+#define LOAD_ANY(f) uint8_t *f(const GamePath *file, const GamePath &p, uint64_t a, uint64_t b, uint64_t c, uint64_t d, OnStack s)
+#define LOAD_ARGS file, p, a, b, c, d, s
+#endif
+static LOAD_ANY((*orig_load_any));
+static void (*orig_step)(uint8_t *);              // Scenario::updateStep; null: no "play from here"
 static void (*orig_logic)(uint8_t *, double);
 
 static void set_speed(uint8_t *scenario, bool paused, double speed) {
@@ -168,6 +188,11 @@ static void go(int64_t t, bool exact = false) {             // to a whole second
 static uint64_t stepping_back;                              // going back in small steps: a temporary checkpoint so many ticks before makes the next ones quick. 0: not
 // "Prepare all": checkpoints for the whole replay, then back to where the user was.
 static struct { bool on; uint64_t back, gap; double started, was_speed; std::vector<std::pair<double, uint64_t>> pace; } prepare_all;      // gap: where the current part ends; pace: time and tick in the last seconds
+// "Play from here": a copy of this moment, opened as a real game, and back. scenario: the game that is played, null until it is loaded; want: as `state`, to go there or back.
+static struct { bool on, running, seen, menu; int want; uint8_t *scenario; uint64_t tick; double speed; Path file; void *app, *box; std::string why; double why_until; } visit;
+static std::atomic<uint8_t *> the_copy;          // what the game made of our file, as soon as it is loaded
+static struct { int x, y, w, h; } visit_box;
+static bool in_visit() { return visit.scenario && !visit.menu && now() - processed < 1; }      // (and no menu of the game is open)
 // No sound while it goes somewhere: it would only be noise. As the game's own "mute" for everything, but its settings do not change.
 static void mute(bool left = false) {                        // left: the user went to the main menu meanwhile
   static bool muted; bool want = !left && (prepare_all.on || state); if (!want && !muted) return;
@@ -187,7 +212,7 @@ static std::set<uint64_t> mark_ticks() { std::set<uint64_t> s; for (auto &m : re
 
 // ---- input ----
 // What the user asks for. Events come at any time, perhaps from another thread, so process() does it, at the start of a frame.
-enum Ask { CLICK, FORWARD, TO_CHECKPOINT, TO_MARK, RESUME, OPEN_FOLDER, MARK, UNMARK, LETTER, NAMED, SHARE, SHARE_MORE, SHARE_SAVE, SHARE_FOLDER, SHARE_CLOSE, FRAMES, PREPARE, STOP };
+enum Ask { CLICK, FORWARD, TO_CHECKPOINT, TO_MARK, RESUME, OPEN_FOLDER, MARK, UNMARK, LETTER, NAMED, SHARE, SHARE_MORE, SHARE_SAVE, SHARE_FOLDER, SHARE_CLOSE, FRAMES, PREPARE, STOP, PLAY, RUN, BACK };
 static std::mutex asked_mutex; static std::vector<std::pair<Ask, int64_t>> asked;
 static void ask(Ask what, int64_t value = 0) { std::lock_guard<std::mutex> l(asked_mutex); asked.push_back({what, value}); }
 static auto take_asked() { std::lock_guard<std::mutex> l(asked_mutex); return std::exchange(asked, {}); }
@@ -256,12 +281,13 @@ static int on_event(void *, uint8_t *e) {
   }
   else if (type == 0x400) move(28, 20);
   else if (type == 0x401 && e[sdl3 ? 24 : 16] == 1) {
-    move(28, 20); const Button *b = nullptr; if (shown()) for (int i = 0; i < button_count; i++) if (over(buttons[i])) b = &buttons[i];
+    move(28, 20); const Button *b = nullptr; if (shown() || in_visit()) for (int i = 0; i < button_count; i++) if (over(buttons[i])) b = &buttons[i];
     if (b || (shown() && (sharing.open || prepare_all.on) && over(share_box))) {
       if (b) ask(b->what, b->value);
       if (b && b->what == SHARE_MORE) held = {b->value, now(), 0};
       pressed = true; memcpy(e, &ignored, 4);
-    } else if (over_bar()) { ask(CLICK, (int64_t)mouse.x); pressed = true; memcpy(e, &ignored, 4); }
+    } else if (in_visit() && over(visit_box)) { pressed = true; memcpy(e, &ignored, 4); }
+    else if (over_bar()) { ask(CLICK, (int64_t)mouse.x); pressed = true; memcpy(e, &ignored, 4); }
     else if (over_disk()) { pressed = true; memcpy(e, &ignored, 4); }
     else if (over_hint()) { ask(RESUME); pressed = true; memcpy(e, &ignored, 4); }
   } else if (type == 0x402 && e[sdl3 ? 24 : 16] == 1 && pressed) { pressed = false; held.value = 0; memcpy(e, &ignored, 4); }
@@ -424,7 +450,7 @@ static void draw(uint8_t *g) {
     rect(l, y, w, h, color(.1, .1, .1, .92)); if (p) draw_picture(g, *p, l + (w - pw) / 2, y + S(4), pw, ph);
     if (p) centered(l + w / 2, y + h - line - S(4), s, white); else text(l + S(8), y + S(4), s, white); };
   // How much disk space the checkpoints use, as the program never deletes any: at the start, with the mouse on the timeline, or when it is much
-  bool much = replay->bytes > replay->limit / 5 * 4 || replay->available < replay->keep_free * 2, near_it = over_disk() || sharing.open || std::any_of(buttons, buttons + button_count, [](auto &b) { return (b.what == SHARE || b.what == PREPARE) && over(b); }) || (mouse.x >= S(12) && mouse.x < W - S(12) && mouse.y >= top && mouse.y < top + panel_h);
+  bool much = replay->bytes > replay->limit / 5 * 4 || replay->available < replay->keep_free * 2, near_it = over_disk() || sharing.open || std::any_of(buttons, buttons + button_count, [](auto &b) { return (b.what == SHARE || b.what == PREPARE || b.what == PLAY) && over(b); }) || (mouse.x >= S(12) && mouse.x < W - S(12) && mouse.y >= top && mouse.y < top + panel_h);
   if (!disk_until) disk_until = now() + 20;
   if (near_it) disk_until = std::max(disk_until, now() + 1.5);                // time to reach it with the mouse
   disk.w = 0; button_count = 0; share_box.w = 0;
@@ -435,16 +461,17 @@ static void draw(uint8_t *g) {
     if (testing) on_screen += "|" + s + " " + std::to_string(b.x + b.w / 2) + "," + std::to_string(b.y + b.h / 2);
     return x + b.w; };
   if (much || now() < disk_until) {
-    std::string s = "Checkpoints: this replay " + gb(replay->bytes) + ", all replays " + gb(replay->all) + (replay->available == replay->unknown ? "" : "; " + gb(replay->available) + " free on the disk"), o = "Open folder", t = "Share...", p = "Prepare all...";
-    bool share = !points.empty() && !prepare_all.on, prepare = !prepare_all.on && max_bytes && first_gap();
-    int w = width(s) + S(20) + bw(o.c_str()), h = line + S(8), left = S(12) + (prepare ? bw(p.c_str()) + S(4) : 0) + (share ? bw(t.c_str()) : 0);
+    std::string s = "Checkpoints: this replay " + gb(replay->bytes) + ", all replays " + gb(replay->all) + (replay->available == replay->unknown ? "" : "; " + gb(replay->available) + " free on the disk"), o = "Open folder", t = "Share...", p = "Prepare all...", l = "Play from here";
+    bool share = !points.empty() && !prepare_all.on, prepare = !prepare_all.on && max_bytes && first_gap(), play = !prepare_all.on && orig_step;
+    int w = width(s) + S(20) + bw(o.c_str()), h = line + S(8), left = S(12) + (prepare ? bw(p.c_str()) + S(4) : 0) + (share ? bw(t.c_str()) + S(4) : 0) + (play ? bw(l.c_str()) : 0);
     if (W - S(12) - w < W / 2 + frames_half + S(6)) raised = row;
     if (left > W / 2 - frames_half - S(6)) left_raised = row;
     disk = {W - S(12) - w, top - h - S(2) - raised, w, h};
     rect(disk.x, disk.y, w, h, color(.1, .1, .1, .92)); text(disk.x + S(8), disk.y + S(4), s, much ? orange : grey);
     button(disk.x + w - bw(o.c_str()), disk.y, o, OPEN_FOLDER);
     int x = S(12), y = top - h - S(2) - left_raised; if (prepare) x = button(x, y, p, PREPARE) + S(4);
-    if (share) button(x, y, t, SHARE);
+    if (share) x = button(x, y, t, SHARE) + S(4);
+    if (play) button(x, y, l, PLAY);
   }
   if (frames_row) {
     uint64_t t = at; std::string n = std::to_string(t), s; for (size_t i = 0; i < n.size(); i++) { if (i && (n.size() - i) % 3 == 0) s += ','; s += n[i]; }
@@ -489,7 +516,8 @@ static void draw(uint8_t *g) {
     share_box = {x, y, w, h}; rect(x, y, w, h, color(.1, .1, .1, .95)); y += S(10); centered(W / 2, y, a, white); y += line + S(10);
     rect(x + S(16), y, w - S(32), S(8), color(.25, .25, .25)); rect(x + S(16), y, (int)((w - S(32)) * std::min(part, 1.)), S(8), orange); y += S(18); centered(W / 2, y, b, grey); y += line + S(10);
     button(W / 2 - width("Stop") / 2 - S(10), y, "Stop", STOP); };
-  if (sharing.open && !state && !naming) dialog();
+  if (visit.want) box("Saving a copy of this moment, to play from here", -1);
+  else if (sharing.open && !state && !naming) dialog();
   else if (state == STEPPING && now() - processed > 1) box("Factorio waits until you close its window (\"Continue\"), then it goes on to " + clock_text(target), -1);
   else if (prepare_all.on) preparing();
   else if (naming && !state) box("Name of this moment: " + name + "_    (Enter; Escape: cancel)", -1);
@@ -504,20 +532,47 @@ static void draw(uint8_t *g) {
   } else if (!notice.empty()) {
     if (!notice_until) notice_until = now() + 20;
     int up = 0, step = line + S(10), end = S(12) + width(notice) + S(24);      // above the buttons at the left, and what is at the right if it is long
-    auto free = [&](int up) { int x = disk.w && raised == up ? disk.x : W; for (int i = 0; i < button_count; i++) if (auto &b = buttons[i]; ((b.what == SHARE || b.what == PREPARE) && left_raised == up) || (b.what == FRAMES && !up)) x = std::min(x, b.x - S(10)); return x; };
+    auto free = [&](int up) { int x = disk.w && raised == up ? disk.x : W; for (int i = 0; i < button_count; i++) if (auto &b = buttons[i]; ((b.what == SHARE || b.what == PREPARE || b.what == PLAY) && left_raised == up) || (b.what == FRAMES && !up)) x = std::min(x, b.x - S(10)); return x; };
     while (up < 2 * step && end > free(up)) up += step;
     if (now() < notice_until) bubble(0, notice, up); else notice.clear();
   }
   if (testing && on_screen != told) { told = on_screen; LOG("on the screen: %s", told.c_str()); }      // where a test can click
 }
+// In the real game: two buttons at the top, where the game has nothing.
+static void draw_visit(uint8_t *g) {
+  int W = field<int16_t>(global(), 0);
+  auto S = [](int v) { return (int)L->as<Scaled (*)(Scaled)>(L->scaled)(v); };
+  auto rect = [&](int x, int y, int w, int h, Color c) { Rect r{x, y, w, h}; L->as<void (*)(void *, const Rect *, const Color *)>(L->fill_rect)(g, &r, &c); };
+  auto text = [&](int x, int y, const std::string &s, Color c) { Point p{x, y}; L->as<void (*)(void *, const Point *, std::string_view, const Color *, void *, int, int)>(L->text_lines)(g, &p, s, &c, font, 0, 0); };
+  auto width = [&](const std::string &s) { return L->as<int (*)(void *, std::string_view, int, double)>(L->text_width)(font, s, 0, 1); };
+  field<uint64_t>(g, L->graphics_offset) = 0; button_count = 0; std::string on_screen = "playing from " + std::to_string(visit.tick);
+  int line = virt<int (*)(void *)>(font, 8)(font); Color white = color(1, 1, 1);
+  std::string a = now() < visit.why_until ? visit.why : visit.want ? "Going back to the replay" : "A copy of the replay at " + clock_text(visit.tick) + (visit.running ? ": you play" : ": time stands still"), b[] = {visit.running ? "Stop time" : "Let time run", "Back to the replay"}; Ask what[] = {RUN, BACK};
+  auto bw = [&](const std::string &s) { return width(s) + S(20); };
+  int h = line + S(20), w = S(12) + width(a) + S(12) + (visit.want ? 0 : bw(b[0]) + S(6) + bw(b[1]) + S(6)), x = (W - w) / 2, y = S(6); visit_box = {x, y, w, h};
+  rect(x, y, w, h, color(.1, .1, .1, .92)); text(x + S(12), y + S(10), a, white); x += S(12) + width(a) + S(12);
+  if (!visit.want) for (int i = 0; i < 2; i++) {
+    Button u{x, y + S(6), bw(b[i]), line + S(8), what[i], 0}; bool on = over(u); buttons[button_count++] = u;
+    rect(u.x, u.y, u.w, u.h, on ? color(1, .63, .2) : color(.4, .4, .4)); text(x + S(10), y + S(10), b[i], on ? color(0, 0, 0) : white); x += u.w + S(6);
+    on_screen += "|" + b[i] + " " + std::to_string(u.x + u.w / 2) + "," + std::to_string(u.y + u.h / 2);
+  }
+  if (testing && on_screen != told) { told = on_screen; LOG("on the screen: %s", told.c_str()); }
+}
+static void end_visit(); static bool box_is_open();
 static void prepare(uint8_t *renderer) {
   orig_prepare(renderer); if (now() - processed > 3) mute(true);
+  if (visit.scenario && field<uint8_t *>(global(), L->g_scenario) != visit.scenario) end_visit();      // the user left it: to the main menu, or to another game
+  if (visit.on && !visit.scenario && !field<uint8_t *>(global(), L->g_scenario) && !box_is_open()) { LOG("the game could not open the copy"); end_visit(); }      // the user is in the main menu
+  static int unseen; if (visit.seen) unseen = 0; else if (visit.scenario && unseen < 2) unseen++;
+  visit.menu = unseen == 2;                                  // a menu of the game is open
+  visit.seen = false;
   uint8_t *g = field<uint8_t *>(*(void **)L->gui.p, L->gui_graphics);
   if (field<uint8_t *>(g, L->graphics_queue) != renderer + L->r_queue) return;  // drawing something else, such as a screenshot
   if (frames_without < 1000) frames_without++;
-  if (shown() && font) draw(g); else if (testing && told != "nothing") LOG("on the screen: %s", (told = "nothing").c_str());
+  if (in_visit() && font) draw_visit(g); else if (shown() && font) draw(g); else if (testing && told != "nothing") LOG("on the screen: %s", (told = "nothing").c_str());
   if (settling) settling--;
   if (state == WANTED) state = DRAWN;
+  if (visit.want == WANTED) visit.want = DRAWN;
 }
 
 // The replay's own panel: tells that a replay is on the screen, and has a font.
@@ -611,13 +666,13 @@ static uint64_t loaded_from;                     // the checkpoint with which th
 static uint8_t *load(const GamePath &path, const GamePath &temp) {
   static bool first = true;
   if (first) {                                   // before the free camera does it, to see clicks first
-    first = false; hook_logic(); atexit([] { try { forget_near(); } catch (...) {} });      // (registered now, it runs before `replay` is destroyed)
+    first = false; hook_logic(); atexit([] { try { end_visit(); forget_near(); } catch (...) {} });      // (registered now, it runs before `replay` is destroyed)
 #ifndef _WIN32
     L->as<bool (*)(int (*)(void *, uint8_t *), void *)>(L->add_watch)(on_event, nullptr);
 #endif
   }
   if (finding) { finding->cancel = true; finding.reset(); }
-  found_text.clear(); look_at_copy(false); drop_copy(); forget_near(); forget_pictures(); prepare_all.on = false; stepping_back = 0; sharing.open = false; naming = false; take_asked(); state = NONE; shown_end = 0; before = JUST_OPENED; noted = at_end = waiting = loading = bad_state = no_space = false; failures = 0; last_made = named = loaded_from = 0; player = connected = 0; refused.clear(); take_asked(); disk_until = 0; replay.reset();
+  found_text.clear(); look_at_copy(false); drop_copy(); visit.want = NONE; end_visit(); forget_near(); forget_pictures(); prepare_all.on = false; stepping_back = 0; sharing.open = false; naming = false; take_asked(); state = NONE; shown_end = 0; before = JUST_OPENED; noted = at_end = waiting = loading = bad_state = no_space = false; failures = 0; last_made = named = loaded_from = 0; player = connected = 0; refused.clear(); take_asked(); disk_until = 0; replay.reset();
 #ifndef _WIN32
   if (const char *s = getenv("SEEK_DIR")) folder = s;
 #endif
@@ -934,9 +989,122 @@ static void arrived(uint8_t *scenario) {
   if (replay->marks.count(before) && !replay->points.count(before) && !bad_state) save_mark(scenario);
 }
 
+// Loads what is needed for `target`, if it is needed. Afterwards there is no game if the user is in the main menu.
+static bool load_for_target(void *app, uint8_t *&scenario) {      // returns whether InGame was replaced
+  bool replaced = false;
+  for (;;) {                                                 // a checkpoint, or on from here?
+    uint64_t c = refused.size() < 2 ? start_for(target) : 0;
+    if (scenario && !visit.on && from_here(target)) break;
+    replaced = replaced || !scenario;
+    Loaded r = load_checkpoint(app, scenario, c);
+    if (r == OK) return true;
+    if (scenario && (r == FAILED || !c)) { target = shown_tick; break; }
+    if (!c) { state = NONE; noted = prepare_all.on = false; mute(); return true; }       // now in the main menu
+    replay->ignore(c);
+  }
+  return replaced;
+}
+
+// ---- a real game from here, and back ----
+// A game with several players is joined under the user's own name: as a new player, if nobody has this name. So while the game loads it, the user has the name
+// of the player who was shown. Only in the memory, and only while `Scenario::loadFactory` runs (in another thread; the game waits for it before it ends).
+static struct { uint8_t was[32]; void *mine; } lent;
+static_assert(sizeof(GameString) == 32, "a string of the game");
+static std::string shown_player;
+static uint8_t *own_name() { auto *a = L->can_borrow_name() && global() ? field<uint8_t *>(global(), L->g_auth) : nullptr; return a ? a + L->auth_name : nullptr; }
+#ifdef _WIN32
+static std::string text_of(uint8_t *s) { size_t n = field<size_t>(s, 16); return n < 100 ? std::string(field<size_t>(s, 24) > 15 ? field<const char *>(s, 0) : (const char *)s, n) : ""; }
+#else
+static std::string text_of(uint8_t *s) { size_t n = field<size_t>(s, 8); return n < 100 ? std::string(field<const char *>(s, 0), n) : ""; }
+#endif
+static void lend_name(const std::string &name) {
+  uint8_t *s = own_name(); if (!s || lent.mine || name.empty() || name == text_of(s)) return;
+  const size_t room = 127; char *m = (char *)L->as<void *(*)(size_t)>(L->op_new)(room + 1); memcpy(m, name.c_str(), name.size() + 1); memcpy(lent.was, s, 32); lent.mine = m;      // (the game's own memory: it may free it)
+#ifdef _WIN32
+  field<char *>(s, 0) = m; field<size_t>(s, 16) = name.size(); field<size_t>(s, 24) = room;
+#else
+  field<char *>(s, 0) = m; field<size_t>(s, 8) = name.size(); field<size_t>(s, 16) = room;
+#endif
+  LOG("joining as the player who was shown");
+}
+static void return_name() {
+  void *m = std::exchange(lent.mine, nullptr); uint8_t *s = m ? own_name() : nullptr; if (!s || field<void *>(s, 0) != m) return;      // (the user logged in meanwhile: then it is right already)
+  LOG("the user has the own name again"); memcpy(s, lent.was, 32); L->as<void (*)(void *, size_t)>(L->op_delete)(m, 128);
+}
+// The game that is played stands still while the user looks at things, as with `game.tick_paused`. Only while the game makes a tick: between them it handles the clicks, and
+// does not let anybody open the inventory while it is paused. And nobody gets achievements for the factory of somebody else, also not later in a saved copy: it counts as
+// a game with commands. It also saves nothing by itself, as its autosaves would replace the user's own: a tick only notes that it is time for one, AppManager::process makes it later.
+static void one_tick(uint8_t *scenario) {
+  if (!visit.on || scenario != the_copy) return orig_step(scenario);
+  auto *map = field<uint8_t *>(game_of(scenario), L->game_map), *p = field<uint8_t *>(map, L->m_paused); uint8_t paused = p[L->paused_flag];
+  if (!visit.running) p[L->paused_flag] = 1;
+  map[L->m_command_used] = 1;
+  orig_step(scenario);
+  if (!visit.running) p[L->paused_flag] = paused;
+  field<uint32_t>(scenario, L->s_autosave) = 0; scenario[L->s_force_autosave] = 0;
+}
+// (simulations in the menus are loaded with it too)
+static LOAD_ANY(load_any) {
+  uint8_t *loaded = nullptr;
+  if (!visit.on || visit.scenario || !file || file->get() != visit.file) {
+    loaded = orig_load_any(LOAD_ARGS); if (loaded && loaded == the_copy) the_copy = nullptr;      // at the place of a copy that is gone
+    return loaded;
+  }
+  lend_name(shown_player);                                   // (it also comes back if the game throws an exception)
+  finally([&] { loaded = orig_load_any(LOAD_ARGS); }, return_name); the_copy = loaded; return loaded;
+}
+static bool box_is_open() {
+  auto *p = field<void **>(visit.app, L->app_states), *end = field<void **>(visit.app, L->app_states + 8);
+  return std::find(p, end, visit.box) != end;
+}
+static void end_visit() {
+  if (!visit.on) return;
+  std::error_code ec; Path f = visit.file; visit = {}; the_copy = nullptr; if (replay && replay->near_file == f) forget_near(); std::filesystem::remove(f, ec); LOG("no longer in a copy of the replay");
+}
+static bool start_visit(void *app, uint8_t *&scenario) {      // returns whether InGame was replaced
+  std::error_code ec; uint64_t t = shown_tick; double t0 = now(), speed = field<double>(speed_of(scenario), L->speed_value); visit.want = NONE; look_at_copy(true);
+  std::filesystem::create_directories(replay->store, ec); replay->count(); forget_near(); Path file = temporary("play");
+  if (replay->available < checkpoint_size() * 2) { tell("Too little disk space for a copy of this moment"); return false; }
+  if (caught([&] { L->as<void (*)(void *, const GamePath &, bool, void *)>(L->save_as)(scenario, GamePath(file), false, nullptr); })) { tell("The game cannot save this moment"); std::filesystem::remove(file, ec); std::filesystem::remove(file.replace_extension(".tmp.zip"), ec); return false; }
+  if (t >= 60 && !bad_state && replay->usable(t)) replay->near_tick = t, replay->near_file = file;      // the way back is quick then
+  shown_player.clear(); if (auto *p = field<uint8_t *>(game_of(scenario), L->game_player); p && L->can_borrow_name()) shown_player = text_of(p + L->player_name);
+  double t1 = now(); uint8_t *old = scenario;                  // as in load_checkpoint
+  L->as<void (*)(void *)>(L->scenario_dtor)(old); L->as<void (*)(void *, size_t)>(L->op_delete)(old, L->scenario_size); scenario = nullptr;
+  L->as<void (*)(void *)>(L->to_main_menu)(app); visit = {}; visit.on = true; visit.tick = t; visit.speed = speed; visit.file = file; visit.app = app; the_copy = nullptr; shown_end = 0;
+  // ... and as InLoadGameDialog::process: this box of the game loads it, and then starts it
+  void *box = L->as<void *(*)(size_t)>(L->op_new)(L->loading_box_size); std::string name = shown_name(replay->path) + ", " + clock_text(t);
+  if (caught([&] { L->as<void (*)(void *, const GameString &, const GamePath &, int, bool, bool)>(L->loading_box)(box, GameString(name), GamePath(file), 0, false, false); })) {
+    L->as<void (*)(void *, size_t)>(L->op_delete)(box, L->loading_box_size); LOG("the game cannot open the copy"); end_visit(); return true;
+  }
+  L->as<void (*)(void *, void *)>(L->push_state)(app, box); visit.box = box; LOG("a copy of tick %llu: %.2f s saving, %.2f s closing", (ull)t, t1 - t0, now() - t1); return true;
+}
+// A frame of it. Returns false if this is something else.
+static bool in_copy(void *self, void *app, uint8_t *&scenario) {
+  if (!visit.on) return false;
+  if (!visit.scenario) {
+    if (scenario != the_copy) { end_visit(); return false; }
+    visit.scenario = scenario; LOG("playing from tick %llu", (ull)tick(scenario));
+  } else if (visit.scenario != scenario) { end_visit(); return false; }
+  state = NONE; prepare_all.on = false; mute(); shown_end = 0; visit.seen = true;
+  for (auto &[what, value] : take_asked()) if (what == RUN) visit.running = !visit.running; else if (what == BACK && !visit.want) visit.want = WANTED;
+  if (visit.want == DRAWN) {
+    visit.want = NONE; double t0 = now(); target = visit.tick; auto was = visit; visit.scenario = nullptr; shown_tick = tick(scenario);
+    load_for_target(app, scenario);
+    if (scenario && !is_replay(scenario)) { visit = was; visit.why = notice.empty() ? "Cannot go back to the replay" : notice; visit.why_until = now() + 10; LOG("still in the copy: the replay could not be opened"); orig_process(self, app); processed = now(); return true; }
+    if (!scenario) { end_visit(); return true; }
+    if (!replay->near_tick || replay->near_file != was.file) { std::error_code ec; std::filesystem::remove(was.file, ec); }
+    visit = {}; the_copy = nullptr; state = STEPPING; noted = was_paused = true; was_speed = was.speed; play_clicked = waiting = at_end = false; started = t0; step_from = tick(scenario); set_speed(scenario, true, 1);
+    if (!target) target = 1;                                 // before the first tick the game shows nothing
+    processed = gui_seen = now(); return true;
+  }
+  orig_process(self, app); processed = now(); return true;
+}
+
 // Every frame, between two ticks: InGame::process. Loading a checkpoint replaces the InGame object by a new one.
 static void process(void *self, void *app) {
+  static bool played;                                        // before "Play from here" paused it
   auto &scenario = field<uint8_t *>(global(), L->g_scenario);
+  if (scenario && replay && !is_replay(scenario) && in_copy(self, app, scenario)) return;
   if (!scenario || !replay || !is_replay(scenario)) { prepare_all.on = false; state = NONE; mute(); noted = waiting = false; shown_end = 0; return orig_process(self, app); }
   shown_tick = tick(scenario); shown_end = end_tick(scenario); if (before == JUST_OPENED) first_tick = before = shown_tick;
   if (auto &p = prepare_all; p.on && state == STEPPING && !speed_of(scenario)[L->speed_paused]) {      // "play" was clicked: that ends it too
@@ -969,8 +1137,14 @@ static void process(void *self, void *app) {
     else if (what == TO_CHECKPOINT) to_next(replay->points, value); else if (what == TO_MARK) to_next(mark_ticks(), value);
     else if (what == MARK) { if (!state && !named) mark(scenario); else if (state) naming = false; } else if (what == UNMARK) unmark();
     else if (what >= SHARE && what <= SHARE_CLOSE) sharing_asked(what, value);
+    else if (what == PLAY) { if (!state && !visit.want) { visit.want = WANTED; played = false; if (uint8_t *s = speed_of(scenario); waiting || !s[L->speed_paused]) { played = !waiting; waiting = false; set_speed(scenario, true, field<double>(s, L->speed_value)); } } }
     else if (what == OPEN_FOLDER) { open_folder(replay->store.parent_path()); tell("Opening the folder with the checkpoints..."); }
     else if (waiting && !state) set_speed(scenario, false, was_speed);
+  }
+  if (visit.want && state) visit.want = NONE;                 // something else was clicked meanwhile
+  if (visit.want == DRAWN) {
+    if (start_visit(app, scenario)) { processed = now(); return; }
+    if (played) set_speed(scenario, false, field<double>(speed_of(scenario), L->speed_value));      // no copy: the replay goes on
   }
   if (!state) start_picture(scenario);
   mute(); look_at_copy(false); load_picture(); sharing_frame(); if (naming) want_text();
@@ -987,16 +1161,7 @@ static void process(void *self, void *app) {
   bool replaced = false;
   if (state == DRAWN) {
     note(scenario); started = now(); state = STEPPING;
-    for (;;) {                                               // a checkpoint, or on from here?
-      uint64_t c = refused.size() < 2 ? start_for(target) : 0;
-      if (scenario && from_here(target)) break;
-      replaced = replaced || !scenario;
-      Loaded r = load_checkpoint(app, scenario, c);
-      if (r == OK) { replaced = true; break; }
-      if (scenario && (r == FAILED || !c)) { target = shown_tick; break; }
-      if (!c) { state = NONE; noted = prepare_all.on = false; mute(); return; }       // now in the main menu
-      replay->ignore(c);
-    }
+    replaced = load_for_target(app, scenario); if (!scenario) return;
     loading = false; step_from = tick(scenario);
     set_speed(scenario, true, 1);                            // the game must not make ticks of its own
   }
@@ -1063,6 +1228,7 @@ extern "C" void seek_init(void) {
   L = l; settings();
   bool ok = (orig_process = (decltype(orig_process))seek_hook(L->process.p, (void *)process)) && (orig_prepare = (decltype(orig_prepare))seek_hook(L->prepare.p, (void *)prepare)) &&
             (orig_load = (decltype(orig_load))seek_hook(L->load_replay.p, (void *)load));      // last: without it the others do nothing
+  if (ok && L->can_play() && !L->update_step.shared && !L->load_factory.shared && (orig_load_any = (decltype(orig_load_any))seek_hook(L->load_factory.p, (void *)load_any))) orig_step = (decltype(orig_step))seek_hook(L->update_step.p, (void *)one_tick);
   if (ok) ready(); else LOG("could not patch the game, no timeline");
 }
 #else
@@ -1104,6 +1270,8 @@ __attribute__((constructor)) static void init() {            // (global C++ obje
   orig_process = (decltype(orig_process))hook(L->process, (void *)process); orig_load = (decltype(orig_load))hook(L->load_replay, (void *)load);
   orig_prepare = (decltype(orig_prepare))hook(L->prepare, (void *)prepare);
   if (!orig_process || !orig_load || !orig_prepare) { LOG("could not patch the game"); _exit(1); }
+  if (L->can_play() && can_hook(L->update_step) && (orig_load_any = (decltype(orig_load_any))hook(L->load_factory, (void *)load_any))) orig_step = (decltype(orig_step))hook(L->update_step, (void *)one_tick);
+  if (!orig_step) LOG("no \"play from here\" in this version");
   ready();
 }
 #endif

@@ -330,7 +330,7 @@ public:
   // A temporary file (saving-123.zip, start-123.zip). A game that crashed leaves them behind.
   static bool unfinished(const fs::path &p) {
     std::string s; auto name = p.filename().native(); for (auto c : name) s += c > 0 && c < 127 ? (char)c : '?';
-    size_t k = s.rfind("saving-", 0) == 0 ? 7 : s.rfind("start-", 0) == 0 || s.rfind("share-", 0) == 0 || s.rfind("found-", 0) == 0 ? 6 : s.rfind("near-", 0) == 0 ? 5 : 0, e = s.find_first_not_of("0123456789", k);
+    size_t k = s.rfind("saving-", 0) == 0 ? 7 : s.rfind("start-", 0) == 0 || s.rfind("share-", 0) == 0 || s.rfind("found-", 0) == 0 ? 6 : s.rfind("near-", 0) == 0 || s.rfind("play-", 0) == 0 ? 5 : 0, e = s.find_first_not_of("0123456789", k);
     return k && e != k && e != std::string::npos && (s.substr(e) == ".zip" || s.substr(e) == ".zip.tmp" || s.substr(e) == ".tmp.zip");
   }
   // Another game may use the same folder, or the user deletes something there, so this is called often. Temporary files count too.

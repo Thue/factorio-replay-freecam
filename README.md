@@ -2,6 +2,7 @@
 
 - **Timeline**: jump to any moment of a replay, forward and back. Mark moments and give them names.
 - **Free camera**: look around freely while the replay runs: other parts of the base, other planets, platforms.
+- **Play from here**: open a copy of any moment as a real game, look at everything or play on, and go back to the replay.
 - **Share** a replay with checkpoints in it: others can jump there at once.
 
 Tested with Factorio **2.1.28** and **2.0.77**, on Linux and Windows, also with Steam. Other 2.0 and 2.1 versions may work;
@@ -66,12 +67,21 @@ autosaves and other saves of the same run, and you can jump there at once, witho
   file is in `%appdata%\Factorio\config` on Windows and in `~/.factorio/config` on Linux, or in `config` in the game's folder if you use the zip version.
 - Save at the end, and open the replay once before your next runs: the program then copies the autosaves, which Factorio overwrites sooner or later.
 
+**Play from here**: a replay does not let you open the player's inventory, chests, or the production statistics. Click "Play from here" above the timeline (move
+the mouse there) and the game opens a copy of this moment as a real game. You are the player who was shown. Time stands still at first,
+so you can look at everything; "Let time run" at the top of the screen lets you play on. "Back to the replay" goes back to the same moment, paused.
+
+- The copy is thrown away when you leave it, and there are no autosaves in it. To keep it, save it in the game's menu, under a new name.
+- There are no achievements in the copy, nor later in a game saved from it.
+- In a replay with several players you are alone: the others are offline. If you save the copy and load it later, Factorio
+  gives you a new character, as in any multiplayer game in which you did not take part.
+
 **Sharing**: "Share..." above the timeline (move the mouse there; it appears when there are checkpoints) saves a copy of the replay with
 some checkpoints in it. You choose how many. The moments you marked are always included. People who have this program can jump to those
 checkpoints at once. For everybody else it is a normal save with a normal replay.
 
 **Disk space**: checkpoints of a large run take many GB: at most 20 GB for each replay, and 5 GB of the disk always stay
-free (you can change both, see [Settings](#settings)). Move the mouse to the timeline to see how much is used; click that text to open the folder
+free (you can change both, see [Settings](#settings)). Move the mouse to the timeline to see how much is used; click "Open folder" there to see the files
 (`replay-checkpoints`, next to your saves). Nothing is deleted automatically: delete what you do not need any more. Your marks are in the same
 folders, in `marks.txt`: keep that file if you want to keep them. Your own saves are never changed.
 
@@ -172,6 +182,8 @@ etc. therefore behave as they did for the recorded player, not as if you were st
 - `BlueprintLibrary::onPlayerJoinGame` marks the player's blueprint library as not yet synchronised, and the recorded
   synchronisation is at the start of the replay. One instruction of it is left out while a checkpoint is loaded.
 - `GuiRenderer::prepare` draws the timeline with the game's own functions and font.
+- "Play from here" saves the moment with `Scenario::saveAs` and gives it to the game's own `InLoadingGameBox`, as the "Load game" window does. While time stands still,
+  `Scenario::updateStep` sees the same flag as with `game.tick_paused`. The way back is a jump with that save as the checkpoint.
 - Shared checkpoints are in the save as `replay-checkpoints/checkpoints.zst` (compressed together with
   [zstd](https://github.com/facebook/zstd), in `src/seek/zstd`), which the game ignores.
 
