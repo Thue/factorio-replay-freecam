@@ -67,7 +67,7 @@ autosaves and other saves of the same run, and you can jump there at once, witho
   file is in `%appdata%\Factorio\config` on Windows and in `~/.factorio/config` on Linux, or in `config` in the game's folder if you use the zip version.
 - Save at the end, and open the replay once before your next runs: the program then copies the autosaves, which Factorio overwrites sooner or later.
 
-**Play from here**: a replay does not let you open the player's inventory, chests, or the production statistics. Click "Play from here" above the timeline (move
+**Play from here**: a replay does not let you open the player's inventory, see circuit conditions, or watch the production statistics. Click "Play from here" above the timeline (move
 the mouse there) and the game opens a copy of this moment as a real game. You are the player who was shown. Time stands still at first,
 so you can look at everything; "Let time run" at the top of the screen lets you play on. "Back to the replay" goes back to the same moment, paused.
 
